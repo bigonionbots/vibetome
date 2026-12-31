@@ -235,8 +235,15 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
         def designer():
             print(f'Loading Qwen3-TTS VoiceDesign on {device or "the default device"} to create reference clips...')
             return tts_qwen.shared_model(device, 'design', lang)
-        if bank.ensure(designer, needed):
-            tts_qwen.release(device, 'design')  # make room for the cloning model
+        missing = len(bank.missing(needed))
+        if missing and post_event:  # progress, and a chance to cancel between clips
+            post_event('CORE_BUILDING', step='voices', done=0, total=missing)
+        try:
+            bank.ensure(designer, needed, on_progress=(lambda done, n: post_event('CORE_BUILDING', step='voices',
+                                                                                 done=done, total=n)) if post_event else None)
+        finally:
+            if missing:
+                tts_qwen.release(device, 'design')  # make room for the cloning model (also when cancelled)
         todo = [(i, c) for i, c in enumerate(selected_chapters, start=1)
                 if getattr(c, 'qwen_needs_audio', False) and not (max_chapters and i > max_chapters)]
         if todo:

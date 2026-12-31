@@ -773,6 +773,32 @@ class CoreQwenTest(unittest.TestCase):
             run()  # everything is ready: nothing is designed again, no model loads
             self.assertEqual((kinds, len(fake.designs)), ([], len(clips)))
 
+    def test_cancel_stops_voice_design_between_clips(self):
+        from vibetome import core
+        tmp = Path(tempfile.mkdtemp())
+        book = build(FIXTURES / 'emotion_story', tmp / 'story.epub')
+        fake, steps = FakeQwen(), []
+
+        class Cancelled(Exception):
+            pass
+
+        def post_event(name, **kw):
+            if name == 'CORE_BUILDING':
+                steps.append((kw['step'], kw.get('done'), kw.get('total')))
+                if kw['step'] == 'voices' and kw.get('done') == 1:
+                    raise Cancelled()  # what the web UI's cancel does inside post_event
+        with mock.patch.object(tts_qwen, 'shared_model', return_value=fake), \
+                mock.patch.object(tts_qwen, 'release') as release:
+            with self.assertRaises(Cancelled):
+                core.main(str(book), 'af_heart', False, 1.0, str(tmp / 'out'), annotate=True, llm_engine=FakeEngine(),
+                          engine='qwen', chapter_numbers=[2], post_event=post_event)
+        total = steps[0][2]
+        self.assertGreater(total, 1)
+        self.assertEqual(steps[:2], [('voices', 0, total), ('voices', 1, total)])  # progress is reported
+        self.assertEqual(len(fake.designs), 1)  # stopped after the first clip
+        self.assertEqual(fake.clones, [])
+        release.assert_called_with(None, 'design')  # VoiceDesign unloaded even so
+
     def test_end_to_end_with_readalong_and_cast(self):
         from vibetome import core
         tmp = Path(tempfile.mkdtemp())

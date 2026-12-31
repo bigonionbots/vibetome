@@ -368,6 +368,7 @@ class JobStore:
             elif job['state'] == 'running':
                 self.cancel_flags.add(job_id)
                 job['message'] = 'Cancelling…'
+                self.save(job)
             return job
 
     # ---------- section text and edits ----------
@@ -748,6 +749,8 @@ class JobStore:
             if job_id in self.cancel_flags:
                 raise JobCancelled()
             with self.lock:
+                if name in ('CORE_CHAPTER_STARTED', 'CORE_PROGRESS'):
+                    job['building'] = None  # past any voice designing: back to chapter progress
                 if name == 'CORE_CHAPTER_STARTED':
                     chapter_by_index[kw['chapter_index']]['status'] = 'running'
                     job['message'] = f"Reading {chapter_by_index[kw['chapter_index']]['name']}"
