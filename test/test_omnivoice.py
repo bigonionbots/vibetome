@@ -70,6 +70,8 @@ class FakeServer:
                 text = form['text']
                 buf = io.BytesIO()
                 soundfile.write(buf, np.full(int(SR * 0.04 * len(text)), 0.1, dtype=np.float32), SR, format='WAV')
+                if 'glitch' in text and int(form.get('seed', 0)) < 1234 + text.count('glitch'):
+                    return self.reply(500, b'Internal Server Error', 'text/plain')  # fails n times
                 drone = 'drone' in text and form.get('seed') == '1234'
                 self.reply(200, buf.getvalue(), 'audio/wav', {'X-No-Speech-Detected': 'true'} if drone else None)
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), H)
@@ -105,6 +107,17 @@ class ClientTest(unittest.TestCase):
         prompt = client.clone_prompt(np.zeros(SR, dtype=np.float32), SR, 'Ref.')
         client.clone_line('a drone line', prompt)
         self.assertEqual([c['seed'] for c in self.srv.calls], ['1234', '1235'])
+
+    def test_server_errors_are_retried_with_another_seed(self):
+        client = tts_omnivoice.OmniVoice(self.srv.url)
+        prompt = client.clone_prompt(np.zeros(SR, dtype=np.float32), SR, 'Ref.')
+        audio = client.clone_line('one glitch', prompt)  # a 500 once, then fine
+        self.assertEqual(len(audio), int(SR * 0.04 * len('one glitch')))
+        self.assertEqual([c['seed'] for c in self.srv.calls], ['1234', '1235'])
+        self.srv.calls.clear()
+        with self.assertRaisesRegex(tts_omnivoice.OmniVoiceError, '500'):  # keeps failing: the run stops
+            client.clone_line('glitch glitch glitch glitch glitch', prompt)
+        self.assertEqual(len(self.srv.calls), 1 + client.ERROR_RETRIES)
 
     def test_addresses_keys_and_unreachable_servers(self):
         self.assertEqual(tts_omnivoice.OmniVoice('192.168.1.236:8880').url, 'http://192.168.1.236:8880')

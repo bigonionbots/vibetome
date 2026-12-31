@@ -45,6 +45,8 @@ class OmniVoice:
     """A client with the cloner interface synthesize_chapter uses: clone_prompt(), clone(),
     sample_rate. seed fixes OmniVoice's sampling so a re-run of a line sounds the same."""
 
+    ERROR_RETRIES = 3  # a line the server fails on (HTTP 5xx other than 503) is tried this many more times
+
     def __init__(self, url=None, api_key=None, parallel=None, language='en', timeout=600, seed=1234,
                  num_step=None):
         url = (url or default_url()).strip()
@@ -123,10 +125,13 @@ class OmniVoice:
 
     def clone_line(self, text, prompt, seed=None):
         """One line as float32 audio at sample_rate. A line that comes back without speech (the
-        server flags it) is tried once more with another seed."""
+        server flags it) is tried once more with another seed. A server error (OmniVoice sometimes
+        fails with a 500 "tensor is empty" on a short line that works on the next try) is tried
+        with another seed up to ERROR_RETRIES times before the run stops."""
         import soundfile
         seed = self.seed if seed is None else seed
-        for attempt in range(2):
+        attempt = errors = 0
+        while True:
             body, ctype = self._form(text, prompt, None if seed is None else seed + attempt)
             for retry in range(3):  # the server answers 503 while it loads or is overloaded
                 status, headers, data = self._send('POST', '/v1/audio/speech/clone', body, {'Content-Type': ctype})
@@ -137,6 +142,12 @@ class OmniVoice:
                 raise OmniVoiceError(f'OmniVoice at {self.url} refused the API key')
             if status != 200:
                 detail = data[:300].decode('utf-8', 'replace')
+                if status >= 500 and errors < self.ERROR_RETRIES:
+                    errors += 1
+                    attempt += 1
+                    print(f'OmniVoice answered {status} for "{text[:60]}…"; trying again with another seed')
+                    time.sleep(1)
+                    continue
                 raise OmniVoiceError(f'OmniVoice answered {status} for the line "{text[:60]}…": {detail}')
             audio, sr = soundfile.read(io.BytesIO(data), dtype='float32')
             if audio.ndim > 1:
@@ -148,7 +159,7 @@ class OmniVoice:
                 if no_speech:
                     print(f'Warning: OmniVoice found no speech in its audio for "{text[:60]}…"; keeping it')
                 return audio.astype(np.float32)
-        return audio
+            attempt += 1
 
     def clone(self, items, on_batch=None, seed=None):
         """items: [(text, clone prompt)]. Returns float32 arrays in the same order, `parallel` lines
