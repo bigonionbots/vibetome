@@ -365,3 +365,14 @@ select:disabled { opacity: .55; }
 .td-add { margin: .5rem 0; }
 .td-title-field { margin-bottom: .75rem; }
 #insert-dialog textarea { width: 100%; font: inherit; }
+
+.save-state { font-size: .72rem; color: var(--muted); margin-left: 6px; font-weight: 400; }
+.save-state.saved { color: var(--ok, #15803d); }
+.save-state.error { color: var(--danger, #b91c1c); }
+.cast-speakers .desc { display: flex; flex-direction: column; }
+.cast-speakers .desc .save-state { align-self: flex-end; min-height: 1em; margin-top: 1px; }
+
+.rec-slot { margin-top: 4px; display: flex; flex-direction: column; gap: 4px; }
+.rec-slot .rec-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: .85rem; }
+.rec-slot textarea { width: 100%; }
+textarea.superseded { opacity: .55; }

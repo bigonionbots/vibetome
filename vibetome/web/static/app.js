@@ -1388,10 +1388,10 @@ function setupCastBox(root) {
   if (!qwenInfo().available) return;
   const emo = $('[data-cast=preview-emotion]', root);
   emo.replaceChildren(...qwenInfo().emotions.map(e => new Option(e, e)));
-  $('[data-cast=accent]', root).onchange = e => saveCast({ accent: e.target.value });
+  castField($('[data-cast=accent]', root), 'accent', v => ({ accent: v }));
   root.querySelectorAll('[data-cast-desc]').forEach(t => {
     const role = t.dataset.castDesc.slice(1);
-    t.onchange = () => saveCast({ [role]: { description: t.value } });
+    castField(t, t.dataset.castDesc, v => ({ [role]: { description: v } }));
   });
   $('[data-cast=filter]', root).oninput = () => renderCast();
   $('[data-cast=show-all]', root).onchange = () => renderCast();
@@ -1402,6 +1402,80 @@ async function loadCast() {
   try { cast = Object.assign(await api(`/api/jobs/${current.id}/cast`), { state: current.state }); renderCast(); }
   catch (e) { $('.cast-hint', view).textContent = `Could not load the cast: ${e.message}`; }
 }
+
+// ---------- cast text fields save as you type ----------
+// A field saves a moment after typing stops, and at once when it loses focus. Saves go one at a time,
+// in order. Unsaved typing survives the list being redrawn, and a field being typed in keeps its
+// text, focus and cursor.
+const castDrafts = new Map();  // `${job id}|${field}` -> {jobId, field, value, makeBody, state, timer, error}
+let castSaveChain = Promise.resolve();
+const CAST_SAVE_DELAY = 800;
+
+function castKey(field) { return `${current ? current.id : ''}|${field}`; }
+
+function castField(el, field, makeBody) {
+  el.dataset.castField = field;
+  const d = castDrafts.get(castKey(field));
+  if (d && d.state !== 'saved') el.value = d.value;  // unsaved typing survives a redraw
+  el.oninput = () => queueCastSave(field, el.value, makeBody, CAST_SAVE_DELAY);
+  el.onblur = () => { const x = castDrafts.get(castKey(field)); if (x && x.state === 'pending') flushCastSave(x); };
+  el.onchange = null;
+}
+
+function queueCastSave(field, value, makeBody, delay) {
+  const key = castKey(field);
+  const d = castDrafts.get(key) || { jobId: current.id, field };
+  clearTimeout(d.timer);
+  Object.assign(d, { value, makeBody, state: 'pending', error: null });
+  castDrafts.set(key, d);
+  showCastState(d);
+  d.timer = setTimeout(() => flushCastSave(d), delay);
+}
+
+function flushCastSave(d) {
+  clearTimeout(d.timer);
+  if (d.state !== 'pending') return castSaveChain;
+  d.state = 'saving';
+  const value = d.value;
+  showCastState(d);
+  castSaveChain = castSaveChain.then(async () => {
+    try {
+      const res = await api(`/api/jobs/${d.jobId}/cast`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(d.makeBody(value)),
+      });
+      if (d.state === 'saving' && d.value === value) d.state = 'saved';  // else more typing is queued
+      if (current && current.id === d.jobId) cast = Object.assign(res, { state: current.state });
+    } catch (e) {
+      if (d.state === 'saving') { d.state = 'error'; d.error = e.message; }
+    }
+    if (current && current.id === d.jobId) renderCast();
+    showCastState(d);
+  });
+  return castSaveChain;
+}
+
+function castUnsaved() { return [...castDrafts.values()].filter(d => d.state === 'pending' || d.state === 'saving' || d.state === 'error'); }
+
+function showCastState(d) {
+  if (!view || !current || current.id !== d.jobId) return;
+  const el = view.querySelector(`[data-cast-state="${CSS.escape(d.field)}"]`);
+  if (!el) return;
+  el.className = `save-state ${d.state}`;
+  el.textContent = { pending: '…', saving: 'Saving…', saved: '✓ Saved', error: `⚠ Not saved: ${d.error || 'error'} (type to retry)` }[d.state] || '';
+  clearTimeout(el._fade);
+  if (d.state === 'saved') el._fade = setTimeout(() => { el.textContent = ''; }, 2500);
+}
+
+window.addEventListener('beforeunload', (e) => {
+  // Send what is still waiting (keepalive lets it finish as the page goes), and warn about it.
+  const left = castUnsaved();
+  for (const d of left.filter(x => x.state === 'pending')) {
+    clearTimeout(d.timer);
+    fetch(`/api/jobs/${d.jobId}/cast`, { method: 'PUT', keepalive: true, headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify(d.makeBody(d.value)) });
+  }
+  if (left.length) { e.preventDefault(); e.returnValue = ''; }
+});
 
 async function saveCast(body) {
   try {
@@ -1430,12 +1504,23 @@ function speaksAsOptions(sel, row) {
 function renderCast() {
   if (!view || !cast) return;
   const active = ['queued', 'running'].includes(current.state);
+  const settled = (el, field) => {  // show the saved value unless this field is being typed in
+    const d = castDrafts.get(castKey(field));
+    return document.activeElement !== el && !(d && d.state !== 'saved');
+  };
   const accent = $('[data-cast=accent]', view);
-  if (document.activeElement !== accent) accent.value = cast.accent;
+  if (settled(accent, 'accent')) accent.value = cast.accent;
   for (const role of ['narrator', 'other']) {
     const t = $(`[data-cast-desc="@${role}"]`, view);
-    if (document.activeElement !== t) t.value = cast[role].description;
+    if (settled(t, `@${role}`)) t.value = cast[role].description;
+    renderRecording($(`.voice-card[data-role="@${role}"] .rec-slot`, view), `@${role}`, cast[role].recording, active);
+    t.classList.toggle('superseded', !!cast[role].recording);
+    $(`.voice-card[data-role="@${role}"] [data-act=cast-reseed]`, view).hidden = !!cast[role].recording;
   }
+  // Remember the field being typed in, to give it back its focus and cursor after the redraw.
+  const focused = document.activeElement && document.activeElement.closest && document.activeElement.closest('.cast-box')
+    && document.activeElement.dataset.castField ? { field: document.activeElement.dataset.castField, start: document.activeElement.selectionStart,
+        end: document.activeElement.selectionEnd, value: document.activeElement.value } : null;
   const filter = $('[data-cast=filter]', view).value.trim().toLowerCase();
   const all = $('[data-cast=show-all]', view).checked;
   let rows = cast.speakers;
@@ -1466,7 +1551,7 @@ function renderCast() {
     acts.append(play);
     if (own) {
       const dice = btn('🎲', 'cast-reseed', 'A new take on this description');
-      dice.dataset.act = 'cast-reseed'; dice.dataset.name = r.name; dice.disabled = active;
+      dice.dataset.act = 'cast-reseed'; dice.dataset.name = r.name; dice.disabled = active; dice.hidden = !!r.recording;
       const book = btn('✨', 'cast-describe', 'Describe this voice from the book: the LLM reads what the narration says about this character and their lines');
       book.dataset.act = 'cast-describe'; book.dataset.name = r.name; book.disabled = active || !cast.annotated;
       acts.append(dice, book);
@@ -1475,15 +1560,31 @@ function renderCast() {
     if (!own && r.as && r.as !== 'own') row.forEach(el => el.classList.add('mapped'));
     out.push(...row);
     if (own) {
+      const wrap = document.createElement('div'); wrap.className = 'desc';
       const desc = document.createElement('textarea');
-      desc.className = 'desc'; desc.rows = 2; desc.maxLength = 400; desc.value = r.description; desc.disabled = active;
+      desc.rows = 2; desc.maxLength = 400; desc.value = r.description; desc.disabled = active;
       desc.title = (r.described_from === 'book' ? 'Described from the book. ' : '') +
         'How this character sounds: gender, age, pitch, texture, pace, temperament (the accent is added from above)';
-      desc.onchange = () => saveCast({ speakers: { [r.name]: { description: desc.value } } });
-      out.push(desc);
+      castField(desc, r.name, v => ({ speakers: { [r.name]: { description: v } } }));
+      const state = document.createElement('span'); state.className = 'save-state'; state.dataset.castState = r.name;
+      desc.classList.toggle('superseded', !!r.recording);
+      const slot = document.createElement('div'); slot.className = 'rec-slot';
+      renderRecording(slot, r.name, r.recording, active);
+      wrap.append(desc, state, slot);
+      out.push(wrap);
     }
   }
   box.replaceChildren(...out);
+  if (focused && focused.field) {
+    const el = view.querySelector(`.cast-box [data-cast-field="${CSS.escape(focused.field)}"]`) || box.querySelector(`[data-cast-field="${CSS.escape(focused.field)}"]`);
+    if (el) {
+      el.value = focused.value;
+      el.focus();
+      try { el.setSelectionRange(focused.start, focused.end); } catch (_) {}
+    }
+  }
+  for (const d of castDrafts.values()) showCastState(d);
+  view.querySelectorAll('.rec-slot button, .rec-slot textarea').forEach(el => { el.disabled = active; });
   view.querySelectorAll('.cast-box textarea, [data-cast=accent], .voice-card button[data-act=cast-reseed]').forEach(el => { el.disabled = active; });
   const undecided = cast.speakers.filter(r => !r.as).length;
   $('[data-act=cast-suggest]', view).disabled = active || !undecided;
@@ -1492,6 +1593,68 @@ function renderCast() {
     : !cast.annotated ? 'Speakers show up here after emotion annotation. Turn it on and they are cast automatically; you can change everything afterwards.'
       : `${cast.speakers.length} speaker names · ${ownCount} with their own voice · ${undecided} undecided` +
         (!filter && !all && cast.speakers.length > CAST_TOP ? ` · showing the ${CAST_TOP} who speak most` : '');
+}
+
+// A voice from a recording: 🎙 to upload, its transcript (saved as you type), ✕ to go back to the description.
+function renderRecording(slot, name, rec, active) {
+  if (!slot) return;
+  const body = v => name.startsWith('@') ? { [name.slice(1)]: { recording_text: v } } : { speakers: { [name]: { recording_text: v } } };
+  const field = `rec:${name}`;
+  const typing = document.activeElement && slot.contains(document.activeElement);
+  if (typing && rec) return;  // don't rebuild the transcript box under the cursor
+  slot.replaceChildren();
+  const pick = document.createElement('input');
+  pick.type = 'file'; pick.hidden = true; pick.accept = 'audio/*,.wav,.mp3,.m4a,.m4b,.flac,.ogg,.opus,.aac,.webm';
+  pick.onchange = () => { if (pick.files[0]) uploadRecording(name, pick.files[0], slot); };
+  const up = document.createElement('button');
+  up.type = 'button'; up.className = 'btn ghost small'; up.disabled = active;
+  if (!rec) {
+    up.textContent = '🎙 Use a recording';
+    up.title = 'Clone this voice from your own recording (5 to 20 seconds of one person speaking clearly) instead of designing it from the description';
+    up.onclick = () => pick.click();
+    slot.append(up, pick);
+    return;
+  }
+  const head = document.createElement('div'); head.className = 'rec-head';
+  const label = document.createElement('span');
+  label.textContent = `🎙 ${rec.label || 'recording'} · ${Number(rec.seconds || 0).toFixed(1)} s`;
+  label.title = 'This voice is cloned from your recording (▶ plays it); the description above is kept for if you remove it';
+  up.textContent = 'Replace'; up.onclick = () => pick.click();
+  const rm = document.createElement('button');
+  rm.type = 'button'; rm.className = 'btn ghost small'; rm.textContent = '✕ Use the description'; rm.disabled = active;
+  rm.onclick = () => removeRecording(name);
+  head.append(label, up, rm, pick);
+  if (!rec.present) head.append(Object.assign(document.createElement('span'), { className: 'save-state error', textContent: '⚠ the file is missing: upload it again' }));
+  const text = document.createElement('textarea');
+  text.rows = 2; text.maxLength = 1000; text.value = rec.text || ''; text.disabled = active;
+  text.placeholder = 'Type exactly what is said in the recording. Qwen3-TTS clones much more closely with it; OmniVoice can do without.';
+  castField(text, field, body);
+  const state = document.createElement('span'); state.className = 'save-state'; state.dataset.castState = field;
+  slot.append(head, text, state);
+  if (!rec.text) slot.append(Object.assign(document.createElement('div'), { className: 'muted small', textContent: 'No transcript yet: Qwen3-TTS will only copy the voice’s general sound.' }));
+}
+
+async function uploadRecording(name, file, slot) {
+  const fd = new FormData();
+  fd.append('name', name); fd.append('file', file);
+  const note = Object.assign(document.createElement('span'), { className: 'muted small', innerHTML: '<span class="spinner"></span> Uploading…' });
+  slot.append(note);
+  try {
+    const res = await fetch(`/api/jobs/${current.id}/cast/recording`, { method: 'POST', body: fd });
+    if (!res.ok) { let m = res.statusText; try { m = (await res.json()).detail || m; } catch (_) {} throw new Error(m); }
+    cast = Object.assign(await res.json(), { state: current.state });
+  } catch (e) { alert(`Could not use that recording: ${e.message}`); }
+  renderCast();
+}
+
+async function removeRecording(name) {
+  if (!confirm('Stop using this recording? The voice goes back to being designed from its description.')) return;
+  try {
+    cast = Object.assign(await api(`/api/jobs/${current.id}/cast/recording/remove`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }),
+    }), { state: current.state });
+  } catch (e) { alert(e.message); }
+  renderCast();
 }
 
 async function castSuggest(btn) {

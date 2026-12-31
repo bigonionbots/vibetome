@@ -108,7 +108,9 @@ class OmniVoice:
 
     def _form(self, text, prompt, seed):
         boundary = 'vibetome' + secrets.token_hex(12)
-        fields = {'text': text, 'ref_text': prompt['text'], 'response_format': 'wav', 'language': self.language}
+        fields = {'text': text, 'response_format': 'wav', 'language': self.language}
+        if prompt.get('text'):  # a recording without a transcript: OmniVoice works from the audio alone
+            fields['ref_text'] = prompt['text']
         if seed is not None:
             fields['seed'] = str(seed)
         if self.num_step:

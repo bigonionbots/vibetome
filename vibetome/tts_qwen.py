@@ -119,6 +119,8 @@ class Cast:
             v = data.get(key.lstrip('@')) or {}
             self.voices[key] = {'description': clean_description(v.get('description') or DEFAULT_VOICES[key]['description']),
                                 'seed': int(v.get('seed', DEFAULT_VOICES[key]['seed']))}
+            if _valid_recording(v.get('recording')):
+                self.voices[key]['recording'] = dict(v['recording'])
         self.characters = {}
         for name, c in (data.get('characters') or {}).items():
             name = str(name).strip()
@@ -128,6 +130,8 @@ class Cast:
             entry['description'] = clean_description(entry.get('description') or 'An adult with a natural, distinctive voice.')
             entry['seed'] = int(entry.get('seed', name_seed(name)))
             entry.setdefault('source', 'user')
+            if not _valid_recording(entry.get('recording')):
+                entry.pop('recording', None)
             self.characters[name] = entry
         lower = {n.lower(): n for n in self.characters}
         self.map = {}
@@ -145,9 +149,10 @@ class Cast:
         self._lookup.update({n.lower(): t for n, t in self.map.items()})
 
     def to_json(self):
-        return {'version': 2, 'accent': self.accent,
-                'narrator': self.voices[NARRATOR], 'other': self.voices[OTHER],
-                'characters': self.characters, 'map': self.map}
+        """A copy: edits build a new Cast from it and must never change this one."""
+        return json.loads(json.dumps({'version': 2, 'accent': self.accent,
+                                      'narrator': self.voices[NARRATOR], 'other': self.voices[OTHER],
+                                      'characters': self.characters, 'map': self.map}, ensure_ascii=False))
 
     def decided(self, name):
         return (name or '').strip().lower() in self._lookup
@@ -166,10 +171,39 @@ class Cast:
         return self.voices[role] if role in self.voices else self.characters[role]
 
     def voice_id(self, role):
-        """Identifies a designed voice: changes when its description, seed or the accent changes."""
+        """Identifies a voice: a designed one changes when its description, seed or the accent changes;
+        a recorded one when its recording or transcript does."""
         v = self.voice(role)
+        rec = v.get('recording')
+        if rec:
+            payload = json.dumps(['recording', rec['file'], rec.get('text') or ''], ensure_ascii=False)
+            return 'rec-' + hashlib.sha1(payload.encode()).hexdigest()[:12]
         payload = json.dumps([design_model_id(), v['description'], self.accent, v['seed']], ensure_ascii=False)
         return hashlib.sha1(payload.encode()).hexdigest()[:12]
+
+    def recording(self, role):
+        """The voice's recording ({'file', 'text', 'label', 'seconds'}), or None for a designed voice."""
+        return self.voice(role).get('recording')
+
+    def set_recording(self, role, recording):
+        """Use a recording (dict as above) as this voice, or None to go back to its description."""
+        data = self.to_json()
+        target = data[role.lstrip('@')] if role in (NARRATOR, OTHER) else data['characters'][role]
+        if recording:
+            if not _valid_recording(recording):
+                raise ValueError('Not a valid recording')
+            target['recording'] = dict(recording)
+        else:
+            target.pop('recording', None)
+        if role not in (NARRATOR, OTHER):
+            target['source'] = 'user'
+        return Cast(data)
+
+    def set_recording_text(self, role, text):
+        rec = self.recording(role)
+        if not rec:
+            raise ValueError(f'{role} has no recording')
+        return self.set_recording(role, dict(rec, text=' '.join(str(text or '').split())[:MAX_RECORDING_TEXT]))
 
     # ----- edits (used by the web UI) -----
 
@@ -218,6 +252,13 @@ class Cast:
         if role not in (NARRATOR, OTHER):
             target['source'] = 'user'
         return Cast(data)
+
+
+MAX_RECORDING_TEXT = 1000
+
+
+def _valid_recording(rec):
+    return isinstance(rec, dict) and bool(re.fullmatch(r'[0-9a-f]{12,40}\.wav', str(rec.get('file') or '')))
 
 
 def _upgrade(data):
@@ -674,8 +715,11 @@ class QwenModel:
             return np.asarray(wavs[0], dtype=np.float32).reshape(-1)
 
     def clone_prompt(self, audio, sr, text):
+        """text: what the clip says. Without it (a recording with no transcript) only the voice's
+        timbre is taken (x-vector mode), which clones less closely."""
         with self.lock, self._on_device():
-            return self.model.create_voice_clone_prompt(ref_audio=(audio, sr), ref_text=text)[0]
+            return self.model.create_voice_clone_prompt(ref_audio=(audio, sr), ref_text=text or None,
+                                                        x_vector_only_mode=not text)[0]
 
     def _clone(self, texts, prompts):
         wavs, sr = self.model.generate_voice_clone(text=texts, language=[self.language] * len(texts),
@@ -812,13 +856,22 @@ class VoiceBank:
         self._prompts = {}
 
     def path(self, role, emotion):
+        rec = self.cast.recording(role)
+        if rec:  # a recorded voice: the one recording, for every emotion
+            return self.recordings / rec['file']
         return self.folder / self.cast.voice_id(role) / f'{emotion}.wav'
+
+    @property
+    def recordings(self):
+        return self.folder / 'recordings'
 
     def missing(self, needed):
         """needed: iterable of (role, emotion). Returns the ones without a clip yet."""
         return sorted({(r, e) for r, e in needed if not self.path(r, e).exists()}, key=str)
 
     def make(self, designer, role, emotion):
+        if self.cast.recording(role):
+            raise ValueError(f'The recording for {role.lstrip("@")} is missing; upload it again')
         voice = self.cast.voice(role)
         instruct = design_instruct(voice['description'], self.cast.accent, emotion, self.settings)
         audio = designer.design(REFERENCE_LINES[emotion], instruct, voice['seed'])
@@ -853,7 +906,8 @@ class VoiceBank:
         if key not in self._prompts:
             import soundfile
             audio, sr = soundfile.read(self.path(role, emotion), dtype='float32')
-            self._prompts[key] = cloner.clone_prompt(audio, sr, REFERENCE_LINES[emotion])
+            rec = self.cast.recording(role)
+            self._prompts[key] = cloner.clone_prompt(audio, sr, (rec.get('text') or '') if rec else REFERENCE_LINES[emotion])
         return self._prompts[key]
 
 

@@ -579,6 +579,10 @@ class JobStore:
             if action == 'describe':
                 return cast_edits.describe(job_dir, kw['name'], llm, emap)
             return cast_edits.suggest(job_dir, llm, emap)
+        if action == 'recording':
+            return cast_edits.set_recording(job_dir, kw['name'], kw['data'], kw.get('filename'), kw.get('text'), emap)
+        if action == 'remove-recording':
+            return cast_edits.remove_recording(job_dir, kw['name'], emap)
         if action == 'preview':
             from vibetome import tts_qwen
 

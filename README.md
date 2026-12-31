@@ -84,7 +84,16 @@ In the web UI the **Voices** panel holds the book's cast:
   "Roquat"), the *other characters* voice or the *narrator* (for names that aren't real characters), or
   *undecided* (the next run decides);
 - ▶ plays the reference clip a run will clone from (pick the emotion to preview), and 🎲 tries a new take on the
-  same description.
+  same description;
+- **🎙 Use a recording** clones any voice (narrator, other characters or a character) from your own recording
+  instead of designing it: 5 to 20 seconds (at most 30) of one person speaking clearly, in any audio format. Type
+  exactly what is said in it: Qwen3-TTS needs that transcript to clone closely (without it, it only copies the
+  general sound), while OmniVoice can work from the audio alone. The recording is used for every emotion, so the
+  voice keeps the recording's delivery. **✕ Use the description** goes back to the designed voice. Only use voices
+  you have permission to use.
+
+Everything in the panel saves as you type (a moment after you stop, or when you leave the field), with a
+"✓ Saved" note.
 
 To review everything before any audio is made, tick **Prepare only** (shown for Qwen3-TTS books instead of
 "Annotate only") and Start: it annotates, casts the characters and designs each voice's neutral reference clip,

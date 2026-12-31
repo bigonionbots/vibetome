@@ -24,7 +24,7 @@ from pathlib import Path
 if os.environ.get('VIBETOME_DEVICE', 'auto').lower() == 'cpu':
     os.environ['CUDA_VISIBLE_DEVICES'] = ''  # must happen before torch is imported
 
-from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.responses import FileResponse, Response, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from typing import Literal
@@ -501,6 +501,7 @@ def preview(req: PreviewRequest):
 class VoiceEdit(BaseModel):
     description: str | None = Field(None, max_length=400)
     reseed: bool = False
+    recording_text: str | None = Field(None, max_length=2000)   # transcript of the voice's recording
 
 
 class CastEdit(BaseModel):
@@ -543,6 +544,30 @@ def put_cast(job_id: str, req: CastEdit):
     return _cast_action(job_id, 'save', accent=req.accent,
                         narrator=req.narrator.model_dump() if req.narrator else None,
                         other=req.other.model_dump() if req.other else None, speakers=req.speakers)
+
+
+MAX_RECORDING_BYTES = 40 * 1024 * 1024
+
+
+@app.post('/api/jobs/{job_id}/cast/recording')
+async def upload_recording(job_id: str, name: str = Form(..., min_length=1, max_length=200),
+                           text: str | None = Form(None, max_length=2000), file: UploadFile = File(...)):
+    """Use a recording as a voice (name: '@narrator', '@other' or a character with its own voice).
+    text: what is said in it (needed by Qwen3-TTS to clone closely; optional for OmniVoice)."""
+    _job_or_404(job_id)
+    data = await file.read(MAX_RECORDING_BYTES + 1)
+    if len(data) > MAX_RECORDING_BYTES:
+        raise HTTPException(413, 'That file is too big for a voice sample; 5 to 20 seconds is plenty')
+    return _cast_action(job_id, 'recording', name=name, data=data, filename=file.filename or '', text=text)
+
+
+class RecordingRemove(BaseModel):
+    name: str = Field(..., min_length=1, max_length=200)
+
+
+@app.post('/api/jobs/{job_id}/cast/recording/remove')
+def remove_recording(job_id: str, req: RecordingRemove):
+    return _cast_action(job_id, 'remove-recording', name=req.name)
 
 
 @app.post('/api/jobs/{job_id}/cast/suggest')

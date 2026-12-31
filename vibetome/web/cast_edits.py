@@ -6,7 +6,15 @@ has its own voice (a description + seed), speaks with an existing character's vo
 duplicates such as "Lord Roquat" into "Roquat"), uses the narrator or the "other characters" voice
 (for names that aren't real characters), or is undecided (the next run decides). Previews play the
 same neutral reference clip the run clones from, creating it with VoiceDesign if needed.
+
+Any voice can instead come from a recording the user uploads (set_recording): converted to 24 kHz
+mono WAV in <book>.voices/recordings/<content hash>.wav, with its transcript. It is then the
+reference clip for every emotion, and no voice is designed for it.
 """
+import hashlib
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 
 from vibetome import emotion, tts_qwen
@@ -33,7 +41,10 @@ def _bank(job_dir, cast, emotion_map=None):
 
 def _voice_view(cast, bank, role):
     v = cast.voice(role)
-    return {'description': v['description'], 'seed': v['seed'], 'has_clip': bank.path(role, 'neutral').exists()}
+    rec = v.get('recording')
+    return {'description': v['description'], 'seed': v['seed'], 'has_clip': bank.path(role, 'neutral').exists(),
+            'recording': {'label': rec.get('label'), 'seconds': rec.get('seconds'), 'text': rec.get('text') or '',
+                          'present': bank.path(role, 'neutral').exists()} if rec else None}
 
 
 def view(job_dir, emotion_map=None):
@@ -76,7 +87,10 @@ def save(job_dir, accent=None, narrator=None, other=None, speakers=None, emotion
         cast = tts_qwen.Cast(data)
     for role, op in ((tts_qwen.NARRATOR, narrator), (tts_qwen.OTHER, other)):
         if op:
-            cast = cast.update_voice(role, op.get('description'), bool(op.get('reseed')))
+            if op.get('description') is not None or op.get('reseed'):
+                cast = cast.update_voice(role, op.get('description'), bool(op.get('reseed')))
+            if op.get('recording_text') is not None:
+                cast = cast.set_recording_text(role, op['recording_text'])
     for name, op in (speakers or {}).items():
         name = str(name).strip()
         if not name or not isinstance(op, dict):
@@ -88,6 +102,10 @@ def save(job_dir, accent=None, narrator=None, other=None, speakers=None, emotion
             cast = cast.update_voice(own, op.get('description'), bool(op.get('reseed')))
         elif op.get('description') is not None or op.get('reseed'):
             raise ValueError(f'{name} has no voice of its own to change')
+        if op.get('recording_text') is not None:
+            if not own:
+                raise ValueError(f'{name} has no voice of its own')
+            cast = cast.set_recording_text(own, op['recording_text'])
     tts_qwen.save_cast(path, cast)
     return view(job_dir, emotion_map)
 
@@ -135,3 +153,76 @@ def preview_clip(job_dir, name, emotion_name, designer_factory, emotion_map=None
     if not path.exists():
         bank.make(designer_factory(), role, emo)
     return path
+
+
+MIN_RECORDING_SECONDS, MAX_RECORDING_SECONDS = 2.0, 30.0
+
+
+def _role(cast, name):
+    """'@narrator' / '@other', or the character with its own voice called `name`."""
+    if name in (tts_qwen.NARRATOR, tts_qwen.OTHER):
+        return name
+    own = next((c for c in cast.characters if c.lower() == str(name).strip().lower()), None)
+    if not own:
+        raise ValueError(f'{name} has no voice of its own: choose "Own voice" first')
+    return own
+
+
+def convert_recording(data, suffix=''):
+    """Any audio file ffmpeg reads -> (24 kHz mono 16-bit WAV bytes, seconds)."""
+    import soundfile
+    if not shutil.which('ffmpeg'):
+        raise ValueError('ffmpeg is needed to read recordings')
+    with tempfile.TemporaryDirectory() as tmp:
+        src, dst = Path(tmp) / f'in{suffix[-8:]}', Path(tmp) / 'out.wav'
+        src.write_bytes(data)
+        proc = subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(src), '-ac', '1', '-ar', str(tts_qwen.SAMPLE_RATE),
+                               '-c:a', 'pcm_s16le', str(dst)], capture_output=True, text=True)
+        if proc.returncode != 0 or not dst.exists():
+            raise ValueError('That file could not be read as audio')
+        info = soundfile.info(str(dst))
+        return dst.read_bytes(), info.frames / info.samplerate
+
+
+def set_recording(job_dir, name, data, filename='', text=None, emotion_map=None):
+    """Make a voice ('@narrator', '@other' or a character with its own voice) come from a recording."""
+    path = cast_file(job_dir)
+    cast = tts_qwen.load_cast(path)
+    role = _role(cast, name)
+    wav, seconds = convert_recording(data, Path(filename or '').suffix)
+    if seconds < MIN_RECORDING_SECONDS:
+        raise ValueError(f'The recording is only {seconds:.1f} s; use 5 to 20 seconds of clear speech')
+    if seconds > MAX_RECORDING_SECONDS:
+        raise ValueError(f'The recording is {seconds:.0f} s; cut it to 5-20 seconds of clear speech '
+                         f'(at most {MAX_RECORDING_SECONDS:.0f}), so the transcript can match it exactly')
+    file = hashlib.sha1(wav).hexdigest()[:16] + '.wav'
+    bank = _bank(job_dir, cast, emotion_map)
+    bank.recordings.mkdir(parents=True, exist_ok=True)
+    (bank.recordings / file).write_bytes(wav)
+    old = cast.recording(role)
+    keep_text = old.get('text') if old and text is None and old.get('file') == file else None
+    rec = {'file': file, 'label': Path(filename or 'recording').name[:120], 'seconds': round(seconds, 1),
+           'text': ' '.join(str(text if text is not None else keep_text or '').split())[:tts_qwen.MAX_RECORDING_TEXT]}
+    cast = cast.set_recording(role, rec)
+    tts_qwen.save_cast(path, cast)
+    _drop_unused_recordings(job_dir, cast)
+    return view(job_dir, emotion_map)
+
+
+def remove_recording(job_dir, name, emotion_map=None):
+    """Back to the voice's description."""
+    path = cast_file(job_dir)
+    cast = tts_qwen.load_cast(path)
+    role = _role(cast, name)
+    cast = cast.set_recording(role, None)
+    tts_qwen.save_cast(path, cast)
+    _drop_unused_recordings(job_dir, cast)
+    return view(job_dir, emotion_map)
+
+
+def _drop_unused_recordings(job_dir, cast):
+    used = {(cast.recording(r) or {}).get('file') for r in [tts_qwen.NARRATOR, tts_qwen.OTHER, *cast.characters]}
+    folder = voices_dir(job_dir) / 'recordings'
+    for f in folder.glob('*.wav') if folder.exists() else []:
+        if f.name not in used:
+            f.unlink()
