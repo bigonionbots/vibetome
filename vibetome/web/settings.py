@@ -1,7 +1,8 @@
 """Connection settings kept in DATA_DIR/settings.json (owner-only file permissions).
 
     {"abs": {"url", "api_key", "library_id", "folder_id", "include_epub"},
-     "opds": {"url", "username", "password"}}
+     "opds": {"url", "username", "password"},
+     "omnivoice": {"url", "api_key", "parallel"}}
 
 public() never returns secrets, only whether they are set. In update(), a secret of None keeps
 the stored one and "" clears it.
@@ -10,9 +11,18 @@ import json
 import os
 from pathlib import Path
 
-SECRETS = {'abs': ('api_key',), 'opds': ('password',)}
+SECRETS = {'abs': ('api_key',), 'opds': ('password',), 'omnivoice': ('api_key',)}
 FIELDS = {'abs': ('url', 'api_key', 'library_id', 'folder_id', 'include_epub'),
-          'opds': ('url', 'username', 'password')}
+          'opds': ('url', 'username', 'password'),
+          'omnivoice': ('url', 'api_key', 'parallel')}
+
+
+def omnivoice(data_dir):
+    """The OmniVoice connection for a run: {'url', 'api_key', 'parallel'} (url defaults to $OMNIVOICE_URL)."""
+    from vibetome import tts_omnivoice
+    conf = load(data_dir)['omnivoice']
+    return {'url': conf.get('url') or tts_omnivoice.default_url(), 'api_key': conf.get('api_key') or None,
+            'parallel': conf.get('parallel') or None}
 
 
 def path(data_dir):
@@ -59,7 +69,12 @@ def update(data_dir, changes):
             if isinstance(value, str):
                 value = value.strip()
             if field == 'url' and value:
-                value = value.rstrip('/') if section == 'abs' else value
+                value = value.rstrip('/') if section in ('abs', 'omnivoice') else value
+            if field == 'parallel':
+                try:
+                    value = max(1, min(16, int(value))) if value not in (None, '') else None
+                except (TypeError, ValueError):
+                    raise ValueError('Parallel lines must be a number from 1 to 16')
             cur[field] = value
     save(data_dir, data)
     return data

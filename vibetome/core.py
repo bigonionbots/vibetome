@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import platform
 import re
+import html
 from io import StringIO
 from types import SimpleNamespace
 from tabulate import tabulate
@@ -30,6 +31,14 @@ from pick import pick
 from vibetome import toc
 
 sample_rate = 24000
+ENGINES = ('kokoro', 'qwen', 'omnivoice')
+CAST_ENGINES = ('qwen', 'omnivoice')  # a cast of designed voices, each line cloned from them
+
+
+def tts_omnivoice_rate(conf):
+    """Characters per second to expect from an OmniVoice server (about 5x real time on a GPU, per line
+    in flight), for the first ETA."""
+    return 40 * max(1, int((conf or {}).get('parallel') or 2))
 
 
 def load_spacy():
@@ -75,7 +84,7 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
          max_chapters=None, max_sentences=None, selected_chapters=None, post_event=None, device=None, readalong=None,
          annotate=False, annotate_only=False, ollama_url=None, ollama_model=None, emotion_map=None,
          annotations_path=None, llm_engine=None, chapter_numbers=None, engine='kokoro', cast_path=None,
-         readalong_bitrate=None, devices=None, cast_model=None):
+         readalong_bitrate=None, devices=None, cast_model=None, omnivoice=None):
     """readalong: None, or 'word' / 'sentence' / 'paragraph' to also write <book>_readalong.epub
     (EPUB 3 Media Overlays) with that highlighting granularity. Word timings exist only for
     English voices; other languages fall back to sentence highlighting. readalong_bitrate: AAC
@@ -99,14 +108,18 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
     its character (cast in <book>.cast.json, or cast_path), using the reference clip of its
     annotated emotion; without annotations the narrator reads everything. Undecided speakers are
     cast automatically (by the LLM, when annotating). Reference clips live in <book>.voices/.
+    engine='omnivoice': the same cast, reference clips and plan as 'qwen', but each line is cloned
+    by an OmniVoice server (tts_omnivoice.py; omnivoice: {'url', 'api_key', 'parallel'}). Qwen3-TTS
+    VoiceDesign still designs the reference clips here, and read-along timings are aligned here.
     devices: with 'qwen', several devices (e.g. ['cuda:0', 'cuda:1']) clone chapters in parallel,
     each taking the next pending chapter when it is free; `device` is used for everything else.
 
     After the LLM work (annotation, casting) the Ollama model is unloaded, so its GPU memory is
     free for the voices."""
-    if engine not in ('kokoro', 'qwen'):
-        raise ValueError(f"engine must be 'kokoro' or 'qwen', not {engine!r}")
-    qwen = engine == 'qwen'
+    if engine not in ENGINES:
+        raise ValueError(f"engine must be one of {', '.join(ENGINES)}, not {engine!r}")
+    qwen = engine in CAST_ENGINES  # the cast pipeline: designed voices, cloned per line
+    omni = engine == 'omnivoice'
     if post_event: post_event('CORE_STARTED')
     load_spacy()
     if output_folder != '.':
@@ -194,7 +207,8 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
     stats = SimpleNamespace(
         total_chars=sum(map(len, texts)),
         processed_chars=0,
-        chars_per_sec=(tts_qwen.CHARS_PER_SEC * max(1, len(devices or [])) if qwen else 500)
+        chars_per_sec=(tts_omnivoice_rate(omnivoice) if omni else
+                       tts_qwen.CHARS_PER_SEC * max(1, len(devices or [])) if qwen else 500)
         if torch.cuda.is_available() else (2 if qwen else 50))
     print('Started at:', time.strftime('%H:%M:%S'))
     print(f'Total characters: {stats.total_chars:,}')
@@ -205,8 +219,14 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
     aligner = None
     if qwen:
         lang = tts_qwen.language_for(language)
+        cloner = None
+        if omni:  # check the server before designing anything, so a wrong address fails at once
+            from vibetome import tts_omnivoice
+            cloner = tts_omnivoice.OmniVoice(language=language, **(omnivoice or {}))
+            info = cloner.health()
+            print(f'OmniVoice at {cloner.url}: {info.get("model_id") or "ready"}, {cloner.parallel} line(s) at a time')
         plan_qwen_chapters(selected_chapters, max_chapters, max_sentences, title, creator, filename, extension,
-                           output_folder, emap, cast, store, readalong)
+                           output_folder, emap, cast, store, readalong, engine)
         needed = set()
         for c in selected_chapters:
             if getattr(c, 'qwen_needs_audio', False):
@@ -220,7 +240,11 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
         todo = [(i, c) for i, c in enumerate(selected_chapters, start=1)
                 if getattr(c, 'qwen_needs_audio', False) and not (max_chapters and i > max_chapters)]
         if todo:
-            synthesize_qwen_chapters(todo, devices or [device], bank, lang, readalong, stats, post_event)
+            if omni:  # one remote "device"; the aligner runs here
+                synthesize_qwen_chapters(todo, [cloner.url], bank, lang, readalong, stats, post_event,
+                                         cloner=cloner, align_device=device)
+            else:
+                synthesize_qwen_chapters(todo, devices or [device], bank, lang, readalong, stats, post_event)
     else:
         # device: None = auto (CUDA if available), or e.g. 'cpu', 'cuda', 'cuda:1'
         pipeline = KPipeline(lang_code=voice[0], repo_id='hexgrad/Kokoro-82M', device=device)  # a for american or b for british etc.
@@ -233,16 +257,15 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
     for i, chapter in enumerate(selected_chapters, start=1):
         if max_chapters and i > max_chapters: break
         text = chapter.extracted_text
-        xhtml_file_name = chapter.get_name().replace(' ', '_').replace('/', '_').replace('\\', '_')
-        chapter_wav_path = Path(output_folder) / filename.replace(extension, f'_chapter_{i}_{voice}_{xhtml_file_name}.wav')
-        intro = f'{title} – {creator}.\n\n' if i == 1 else ''
+        chapter_wav_path = chapter_audio_path(output_folder, filename, extension, chapter, voice, '.wav')
+        intro = book_intro(title, creator, i, selected_chapters)
         if qwen:  # planned (and stale audio removed) by plan_qwen_chapters
             chapter_wav_path, fingerprint_path = chapter.qwen_wav, chapter.qwen_wav.with_suffix('.fingerprint')
             units, fingerprint = chapter.qwen_units, chapter.qwen_fingerprint
         elif annotate:
             # Separate name so plain and annotated runs never reuse each other's audio, plus a
             # fingerprint of the annotations, map, voice and speed so edits trigger regeneration.
-            chapter_wav_path = chapter_wav_path.with_name(chapter_wav_path.stem + '.emo.wav')
+            chapter_wav_path = chapter_audio_path(output_folder, filename, extension, chapter, voice, '.emo.wav')
             fingerprint_path = chapter_wav_path.with_suffix('.fingerprint')
             chapter_ann = ann.chapter_spans(store, chapter.chapter_index + 1, chapter.emo_paragraphs)
             fingerprint = emotion.chapter_fingerprint(emap, chapter_ann, voice, speed, chapter.emo_paragraphs)
@@ -363,12 +386,14 @@ def switch_llm(llm_engine, ollama_url, ollama_model, cast_model):
         release_llm(None, ollama_url, ollama_model)
 
 
-def synthesize_qwen_chapters(chapters, devices, bank, lang, readalong, stats, post_event=None):
+def synthesize_qwen_chapters(chapters, devices, bank, lang, readalong, stats, post_event=None, cloner=None,
+                             align_device=None):
     """Clone planned chapters (from plan_qwen_chapters) on one or more devices at once. Each device
     loads its own Base model (and word aligner) and takes the next pending chapter, longest first, so
     the devices finish together. A device that can't load sits the book out; a chapter that runs a
     device out of memory goes back to the queue for another. Writes each chapter's wav, timing and
-    fingerprint, and sets chapter.qwen_done."""
+    fingerprint, and sets chapter.qwen_done. cloner: a ready cloner to use instead of loading Qwen3-TTS
+    Base (OmniVoice; one entry in devices), with the aligner on align_device."""
     import queue as queue_mod
     import threading
     from vibetome import readalong as ra, tts_qwen
@@ -393,13 +418,17 @@ def synthesize_qwen_chapters(chapters, devices, bank, lang, readalong, stats, po
         tee = sys.stdout if hasattr(sys.stdout, 'inherit') else None  # the web UI's per-job log
         if tee:
             tee.inherit(parent)
-        if dev and str(dev).startswith('cuda') and torch.cuda.is_available():
-            torch.cuda.set_device(torch.device(dev))  # per thread: otherwise this thread's work lands on cuda:0
+        local = align_device if cloner is not None else dev
+        if local and str(local).startswith('cuda') and torch.cuda.is_available():
+            torch.cuda.set_device(torch.device(local))  # per thread: otherwise this thread's work lands on cuda:0
         try:
             try:
-                print(f'Loading Qwen3-TTS Base on {dev or "the default device"}...')
-                cloner = tts_qwen.shared_model(dev, 'base', lang)
-                aligner = load_aligner(dev) if readalong else None
+                if cloner is not None:
+                    model = cloner
+                else:
+                    print(f'Loading Qwen3-TTS Base on {dev or "the default device"}...')
+                    model = tts_qwen.shared_model(dev, 'base', lang)
+                aligner = load_aligner(local) if readalong else None
             except Exception as e:
                 print(f'{dev}: could not load Qwen3-TTS ({type(e).__name__}: {e}); it sits this book out')
                 return
@@ -414,7 +443,7 @@ def synthesize_qwen_chapters(chapters, devices, bank, lang, readalong, stats, po
                     start = time.time()
                     event('CORE_CHAPTER_STARTED', chapter_index=chapter.chapter_index)
                     timing = {'version': 1, 'digest': ra.blocks_digest(chapter.ra_blocks)} if readalong else {'version': 1}
-                    audio = tts_qwen.synthesize_chapter(cloner, bank, chapter.qwen_units, chapter.emo_paragraphs,
+                    audio = tts_qwen.synthesize_chapter(model, bank, chapter.qwen_units, chapter.emo_paragraphs,
                                                         timing=timing, aligner=aligner, on_progress=progress)
                     wav = chapter.qwen_wav
                     soundfile.write(wav, np.concatenate(audio), sample_rate)
@@ -497,8 +526,36 @@ def prepare_voices(file_path, output_folder, cast_path, store, emap, llm_engine,
     print(f'Voices ready: {len(roles)} ({len(cast.characters)} characters, the narrator and other characters)')
 
 
+CHAPTER_SIDECARS = ('.timing.json', '.marks.json', '.fingerprint')
+
+
+def chapter_audio_path(output_folder, filename, extension, chapter, tag, suffix):
+    """<book>_chapter_<#>_<tag>_<section file>.<suffix>, numbered by the section's # in the chapter
+    table, so selecting, unselecting or inserting chapters never renames (and so regenerates) the
+    others. Files from before, numbered by position in the selection, are adopted (renamed)."""
+    safe = chapter.get_name().replace(' ', '_').replace('/', '_').replace('\\', '_')
+    stem = filename.replace(extension, '')
+    path = Path(output_folder) / f'{stem}_chapter_{chapter.chapter_index + 1}_{tag}_{safe}{suffix}'
+    if not path.exists() and Path(output_folder).is_dir():
+        pattern = re.compile(re.escape(f'{stem}_chapter_') + r'\d+' + re.escape(f'_{tag}_{safe}{suffix}') + '$')
+        old = next((f for f in Path(output_folder).iterdir() if pattern.match(f.name)), None)
+        if old is not None:
+            for a, b in [(old, path)] + [(old.with_suffix(x), path.with_suffix(x)) for x in CHAPTER_SIDECARS]:
+                if a.exists() and not b.exists():
+                    a.rename(b)
+    return path
+
+
+def book_intro(title, creator, position, chapters):
+    """'Title – Author.' spoken before the first chapter, unless the book opens with a chapter the
+    user inserted (which is how they replace it, e.g. with their own title announcement)."""
+    if position != 1 or (chapters and toc.is_inserted(chapters[0].get_name())):
+        return ''
+    return f'{title} – {creator}.\n\n'
+
+
 def plan_qwen_chapters(chapters, max_chapters, max_sentences, title, creator, filename, extension, output_folder,
-                       emap, cast, store, readalong):
+                       emap, cast, store, readalong, engine='qwen'):
     """Plan every selected chapter for Qwen before any model loads, so the reference clips they
     need can all be made first. Sets chapter.qwen_wav / qwen_units / qwen_fingerprint /
     qwen_needs_audio, and deletes audio whose fingerprint no longer matches."""
@@ -506,14 +563,20 @@ def plan_qwen_chapters(chapters, max_chapters, max_sentences, title, creator, fi
     for i, chapter in enumerate(chapters, start=1):
         if max_chapters and i > max_chapters:
             break
-        xhtml_file_name = chapter.get_name().replace(' ', '_').replace('/', '_').replace('\\', '_')
-        wav = Path(output_folder) / filename.replace(extension, f'_chapter_{i}_qwen_{xhtml_file_name}.qwen.wav')
-        intro = f'{title} – {creator}.\n\n' if i == 1 else ''
+        # Separate files per engine, so switching between Qwen and OmniVoice keeps both versions.
+        tag = 'omni' if engine == 'omnivoice' else 'qwen'
+        wav = chapter_audio_path(output_folder, filename, extension, chapter, tag, f'.{tag}.wav')
+        intro = book_intro(title, creator, i, chapters)
         spans = ann.chapter_spans(store, chapter.chapter_index + 1, chapter.emo_paragraphs) if store else \
             [ann.merge_narration(p, ann.fallback_spans(p.spans)) for p in chapter.emo_paragraphs]
         units = tts_qwen.plan_chapter(emap, cast, chapter.emo_paragraphs, spans, intro_text=intro or None,
                                       max_units=max_sentences)
-        fingerprint = tts_qwen.chapter_fingerprint(units, tts_qwen.base_model_id())
+        if engine == 'omnivoice':
+            from vibetome import tts_omnivoice
+            model_key = tts_omnivoice.MODEL_KEY
+        else:
+            model_key = tts_qwen.base_model_id()
+        fingerprint = tts_qwen.chapter_fingerprint(units, model_key)
         fp_path = wav.with_suffix('.fingerprint')
         if wav.exists() and not (fp_path.exists() and fp_path.read_text() == fingerprint):
             print(f'Text, annotations or cast changed for chapter {i}, regenerating')
@@ -820,7 +883,11 @@ def m4b_chapters(book, file_path, wavs, wav_chapters):
                                                  mine)
                 times = toc.load_times(wav)
                 marks = [(t, toc.estimate_time(b, texts, duration, times)) for t, b in found]
-            sections.append({'duration': duration, 'marks': marks, 'fallback': first[:80] or c.get_name()})
+            if not marks and toc.is_inserted(c.get_name()):  # its own chapter even if the TOC wasn't patched
+                found = re.search(rb'<title>([^<]*)</title>', c.get_content() or b'')
+                marks = [(html.unescape(found.group(1).decode('utf-8', 'replace')) if found else first[:80], 0.0)]
+            sections.append({'duration': duration, 'marks': marks, 'fallback': first[:80] or c.get_name(),
+                             'keep': toc.is_inserted(c.get_name())})
         result = toc.chapters(sections, has_toc=bool(entries))
         print('Audiobook chapters: ' + ', '.join(f"{t} ({strfdelta(b - a, '{H}:{M:02}:{S:02}')})" for a, b, t in result))
         return result

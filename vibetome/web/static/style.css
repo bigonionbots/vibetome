@@ -359,3 +359,9 @@ select:disabled { opacity: .55; }
 .abs-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
 .abs-row[hidden] { display: none; }
 [data-field=readalong-bitrate] { margin-top: 6px; }
+
+.ch-inserted { margin-left: .4rem; font-size: .7rem; font-weight: 600; color: var(--accent, #6b5bd2); border: 1px solid currentColor; border-radius: 4px; padding: 0 .3rem; }
+.td-para.added { border-left: 3px solid var(--accent, #6b5bd2); padding-left: .5rem; }
+.td-add { margin: .5rem 0; }
+.td-title-field { margin-bottom: .75rem; }
+#insert-dialog textarea { width: 100%; font: inherit; }

@@ -41,8 +41,14 @@ def cli_main():
     parser.add_argument('--readalong-bitrate', choices=['32k', '48k', '64k'], default='48k',
                         help='AAC bitrate of the audio inside the read-along EPUB (default 48k; 32k halves the size of 64k)')
     eng = parser.add_argument_group('voice engine')
-    eng.add_argument('--engine', choices=['kokoro', 'qwen'], default='kokoro',
-                     help='kokoro (fast) or qwen (Qwen3-TTS: a designed voice per character, about 1x real time; needs the qwen extra)')
+    eng.add_argument('--engine', choices=['kokoro', 'qwen', 'omnivoice'], default='kokoro',
+                     help='kokoro (fast), qwen (Qwen3-TTS: a designed voice per character, about 1x real time; needs '
+                          'the qwen extra) or omnivoice (the same cast, each line cloned by an OmniVoice server)')
+    eng.add_argument('--omnivoice-url', default=None, metavar='URL',
+                     help='OmniVoice server for --engine omnivoice (default: $OMNIVOICE_URL or http://localhost:8880); '
+                          'an API key comes from $OMNIVOICE_API_KEY')
+    eng.add_argument('--omnivoice-parallel', type=int, default=None, metavar='N',
+                     help="lines sent to OmniVoice at once (default 2; match the server's --max-concurrent)")
     eng.add_argument('--cast', default=None, metavar='FILE',
                      help='Qwen cast JSON: voice descriptions and speaker mapping (default: <output>/<book>.cast.json, created on first run)')
     parser.add_argument('-o', '--output', default='.', help='Output folder for the audiobook and temporary files', metavar='FOLDER')
@@ -66,7 +72,9 @@ def cli_main():
          ollama_model=args.ollama_model, cast_model=args.cast_model or os.environ.get('OLLAMA_CAST_MODEL'),
          emotion_map=args.emotion_map, annotations_path=args.annotations,
          chapter_numbers=parse_chapter_list(args.chapters), engine=args.engine,
-         cast_path=args.cast, readalong_bitrate=args.readalong_bitrate, device='cuda' if args.cuda and args.engine == 'qwen' else None)
+         cast_path=args.cast, readalong_bitrate=args.readalong_bitrate, device='cuda' if args.cuda and args.engine != 'kokoro' else None,
+         omnivoice={'url': args.omnivoice_url, 'api_key': os.environ.get('OMNIVOICE_API_KEY'),
+                    'parallel': args.omnivoice_parallel} if args.engine == 'omnivoice' else None)
 
 
 def parse_chapter_list(spec):

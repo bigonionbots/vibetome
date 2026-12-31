@@ -11,7 +11,7 @@
 <header class="topbar">
   <div class="brand"><span class="logo">🎧</span> VibeTome <span class="sub">e-book → audiobook · <a href="https://github.com/bigonionbots/vibetome#credits" target="_blank" rel="noopener" title="Vibe-coded with an AI assistant; built on audiblez, with ideas from Alexandria">vibe-coded</a></span></div>
   <div class="top-actions">
-    <button type="button" class="btn ghost small" id="open-connections" title="Audiobookshelf and OPDS library settings">⚙ Connections</button>
+    <button type="button" class="btn ghost small" id="open-connections" title="Audiobookshelf, OPDS library and OmniVoice server settings">⚙ Connections</button>
     <div id="device" class="device-badge" title="Synthesis device">…</div>
   </div>
 </header>
@@ -68,8 +68,38 @@
         <input type="password" data-cn="opds-pass" placeholder="set or change" autocomplete="off"></label>
     </div>
   </section>
+  <section class="sd-section">
+    <h3>OmniVoice server</h3>
+    <p class="muted small">For the <b>OmniVoice</b> voice engine: an <a href="https://github.com/maemreyo/omnivoice-server" target="_blank" rel="noopener">omnivoice-server</a>
+      on this machine or another one. It clones every line from the book's designed voices (made here by Qwen3-TTS).</p>
+    <label class="field"><span>Server address</span><input type="text" data-cn="omni-url" spellcheck="false"></label>
+    <div class="grid2">
+      <label class="field"><span>Lines at once <small class="muted">(its --max-concurrent)</small></span>
+        <input type="number" min="1" max="16" data-cn="omni-parallel" placeholder="2"></label>
+      <label class="field"><span>API key <small class="muted" data-cn="omni-key-state"></small></span>
+        <input type="password" data-cn="omni-key" placeholder="only if the server has one" autocomplete="off"></label>
+    </div>
+    <div class="row-actions"><button type="button" class="btn small" data-cn="omni-test">Test connection</button>
+      <span class="small muted" data-cn="omni-status"></span></div>
+  </section>
   <div class="sd-foot"><span class="small muted" data-cn="saved"></span>
     <button type="button" class="btn primary small" data-cn="save">Save</button></div>
+</dialog>
+
+<dialog id="insert-dialog" class="side-dialog">
+  <div class="sd-head"><h2>Insert a chapter</h2><button type="button" class="btn ghost small" data-ins="cancel" aria-label="Close">✕</button></div>
+  <section class="sd-section">
+    <p class="muted small">Your own text, read like the rest of the book and listed as its own chapter in the audiobook
+      (and the read-along EPUB). For example, a title announcement when the book has none. A chapter inserted at the
+      very start replaces the automatic “Title – Author” line.</p>
+    <label class="field"><span>Chapter title</span><input type="text" data-ins="title" maxlength="200"></label>
+    <label class="field"><span>Text to read <small class="muted">(a blank line starts a new paragraph)</small></span>
+      <textarea data-ins="text" rows="6" spellcheck="true"></textarea></label>
+    <label class="field"><span>Where</span><select data-ins="before"></select></label>
+  </section>
+  <div class="sd-foot"><span class="small muted" data-ins="status"></span>
+    <button type="button" class="btn ghost small" data-ins="cancel">Cancel</button>
+    <button type="button" class="btn primary small" data-ins="add">Insert</button></div>
 </dialog>
 
 <dialog id="library-dialog" class="library-dialog">
@@ -104,6 +134,7 @@
       </div>
       <button class="btn small td-lock" data-td="lock" aria-pressed="false">🔒 Locked</button>
       <button class="btn ghost small danger" data-td="revert-all">↺ Revert section</button>
+      <button class="btn ghost small danger" data-td="delete-chapter" hidden>🗑 Delete chapter</button>
       <button class="btn ghost small" data-td="close" aria-label="Close">✕</button>
     </div>
   </div>
@@ -190,6 +221,7 @@
           <select data-field="engine">
             <option value="kokoro">Kokoro: fast, one voice</option>
             <option value="qwen">Qwen3-TTS: natural, a voice per character (slow)</option>
+            <option value="omnivoice">OmniVoice: the same cast, voiced by your OmniVoice server</option>
           </select>
           <small class="muted engine-hint"></small>
         </label>
@@ -307,6 +339,7 @@
         <button class="btn ghost small" data-act="sel-auto" title="Chapters detected automatically">Auto</button>
         <button class="btn ghost small" data-act="sel-all">All</button>
         <button class="btn ghost small" data-act="sel-none">None</button>
+        <button class="btn ghost small" data-act="insert-chapter" title="Add a chapter of your own text, e.g. the book's title and author">＋ Insert chapter</button>
       </div>
     </div>
     <div class="table-wrap">

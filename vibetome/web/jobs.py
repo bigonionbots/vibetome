@@ -28,7 +28,7 @@ from pathlib import Path
 ACTIVE_STATES = ('queued', 'running')
 ALL_GPUS = 'gpus'
 # Per-chapter intermediates in out/. Kept, they let a re-run regenerate only changed chapters.
-CHAPTER_CACHE_GLOBS = ('*.wav', '*.timing.json', '*.fingerprint')
+CHAPTER_CACHE_GLOBS = ('*.wav', '*.timing.json', '*.marks.json', '*.fingerprint')
 JOB_ID_RE = re.compile(r'^[0-9a-f]{12}$')
 
 
@@ -118,6 +118,8 @@ def add_toc_titles(job, epub_path):
         job['has_toc'] = False
         return
     for c in job['chapters']:
+        if c.get('inserted'):
+            continue
         name = names[c['index']] if c['index'] < len(names) else None
         c['toc'] = [t for t, _ in toc.section_entries(entries, name)] if name else []
     job['has_toc'] = bool(entries)
@@ -322,8 +324,9 @@ class JobStore:
               engine='kokoro', readalong_bitrate='48k'):
         """annotation: None, or {'annotate': bool, 'annotate_only': bool, 'ollama_url': str, 'ollama_model': str,
         'cast_model': str (casting, Qwen only; defaults to ollama_model)}.
-        engine: 'kokoro' or 'qwen' (Qwen3-TTS; voices come from the book's cast)."""
-        if engine not in ('kokoro', 'qwen'):
+        engine: 'kokoro', 'qwen' (Qwen3-TTS; voices come from the book's cast) or 'omnivoice' (the
+        same cast, lines cloned by the OmniVoice server set in Connections)."""
+        if engine not in ('kokoro', 'qwen', 'omnivoice'):
             raise ValueError(f'Unknown engine {engine}')
         annotation = annotation or {}
         annotate = bool(annotation.get('annotate') or annotation.get('annotate_only'))
@@ -370,34 +373,57 @@ class JobStore:
     # ---------- section text and edits ----------
 
     def chapter_text(self, job_id, chapter_index):
-        """Paragraphs of a section: original text, current (possibly edited) text, edited flag."""
+        """Paragraphs of a section: original text, current (possibly edited) text, edited flag; plus
+        the paragraphs added to it. An inserted section has only added paragraphs and a title."""
         from vibetome.web import edits
         job = self.get(job_id)
         ch = next((c for c in job['chapters'] if c['index'] == chapter_index), None)
         if ch is None:
             raise KeyError(chapter_index)
         job_dir = self.dir(job_id)
+        data = edits.load_edits(job_dir)
         originals = edits.original_paragraphs(job_dir / 'book.epub', ch['name'])
-        overrides = edits.chapter_edits(job_dir, chapter_index)
+        entry = data['chapters'].get(str(chapter_index), {})
+        overrides = entry.get('blocks', {})
+        rec = edits.inserted_record(data, chapter_index)
         return {
-            'index': chapter_index, 'name': ch['name'],
+            'index': chapter_index, 'name': ch['name'], 'inserted': rec is not None,
+            'title': rec['title'] if rec else None,
             'paragraphs': [{'block': b, 'original': text, 'text': overrides.get(str(b), text),
                             'edited': str(b) in overrides} for b, text in enumerate(originals)],
+            'added': list(entry.get('added', [])),
         }
 
-    def set_chapter_edits(self, job_id, chapter_index, texts):
+    def _check_editable(self, job):
+        if job['state'] in ACTIVE_STATES:
+            raise ValueError('Wait for the job to finish (or cancel it) before editing text')
+
+    def _refresh_row(self, job_dir, ch, originals, overrides, added):
+        from vibetome.web import edits
+        current = [overrides.get(str(b), t) for b, t in enumerate(originals)] + list(added)
+        spoken = [t for t in current if t]
+        ch['edited'] = len(overrides) + len(added)
+        ch['chars'] = len('\n'.join(spoken))
+        ch['preview'] = ' '.join(spoken)[:160] + ('…' if len(' '.join(spoken)) > 160 else '')
+        for f in edits.stale_outputs(job_dir / 'out', ch['name']):
+            f.unlink()
+
+    def set_chapter_edits(self, job_id, chapter_index, texts, added=None, title=None):
         """Replace a section's edits. texts: {block index: text}; paragraphs left out, or equal to
-        the original, are reverted. Updates the section's char count and preview, and deletes its
-        generated audio so the next run can't reuse audio for the old text."""
+        the original, are reverted. added: the paragraphs after the original ones (None keeps them,
+        [] removes them). title: an inserted section's title (None keeps it). Updates the section's
+        char count and preview, and deletes its generated audio so the next run can't reuse audio
+        for the old text."""
         from vibetome.web import edits
         with self.lock:
             job = self.get(job_id)
-            if job['state'] in ACTIVE_STATES:
-                raise ValueError('Wait for the job to finish (or cancel it) before editing text')
+            self._check_editable(job)
             ch = next((c for c in job['chapters'] if c['index'] == chapter_index), None)
             if ch is None:
                 raise KeyError(chapter_index)
             job_dir = self.dir(job_id)
+            data = edits.load_edits(job_dir)
+            rec = edits.inserted_record(data, chapter_index)
             originals = edits.original_paragraphs(job_dir / 'book.epub', ch['name'])
             overrides = {}
             for b, text in texts.items():
@@ -409,16 +435,82 @@ class JobStore:
                 text = edits.normalize_override(text)
                 if text != originals[b]:
                     overrides[str(b)] = text
-            data = edits.load_edits(job_dir)
-            data['chapters'][str(chapter_index)] = {'name': ch['name'], 'blocks': overrides}
+            entry = data['chapters'].get(str(chapter_index), {})
+            if added is None:
+                added = entry.get('added', [])
+            else:
+                if len(added) > edits.MAX_ADDED or any(len(t or '') > edits.MAX_PARAGRAPH_CHARS for t in added):
+                    raise ValueError('Too many or too long added paragraphs')
+                added = [t for t in (edits.normalize_override(t) for t in added) if t]
+            if rec is not None:
+                if title is not None:
+                    title = ' '.join(str(title).split())[:edits.MAX_TITLE]
+                    if not title:
+                        raise ValueError('An inserted chapter needs a title')
+                    rec['title'] = title
+                    ch['toc'] = [title]
+                    ch['name_title'] = title
+                if not added:
+                    raise ValueError('An inserted chapter needs some text (or delete the chapter)')
+            data['chapters'][str(chapter_index)] = {'name': ch['name'], 'blocks': overrides, 'added': added}
             edits.save_edits(job_dir, data)
-            current = [overrides.get(str(b), t) for b, t in enumerate(originals)]
-            spoken = [t for t in current if t]
-            ch['edited'] = len(overrides)
-            ch['chars'] = len('\n'.join(spoken))
-            ch['preview'] = ' '.join(spoken)[:160] + ('…' if len(' '.join(spoken)) > 160 else '')
-            for f in edits.stale_outputs(job_dir / 'out', ch['name']):
+            self._refresh_row(job_dir, ch, originals, overrides, added)
+            self.save(job)
+            return job
+
+    def insert_chapter(self, job_id, title, text, before=None):
+        """Add a section of the user's own text, spoken like the rest and an m4b chapter of its own,
+        before the section with chapter index `before` (None: at the end). Returns the job."""
+        from vibetome.web import edits
+        title = ' '.join(str(title or '').split())[:edits.MAX_TITLE]
+        paragraphs = edits.split_paragraphs(text)
+        if not title:
+            raise ValueError('Give the chapter a title')
+        if not paragraphs:
+            raise ValueError('Give the chapter some text to read')
+        if sum(len(p) for p in paragraphs) > edits.MAX_PARAGRAPH_CHARS * 5:
+            raise ValueError('That is too much text for one inserted chapter')
+        with self.lock:
+            job = self.get(job_id)
+            self._check_editable(job)
+            rows = job['chapters']
+            if before is not None and not any(c['index'] == before for c in rows):
+                raise ValueError('Insert before which section?')
+            job_dir = self.dir(job_id)
+            data = edits.load_edits(job_dir)
+            # The next chapter index: after every section, inserted ones (even deleted) included.
+            index = max([c['index'] for c in rows] + [r['index'] for r in data['inserted']]) + 1
+            rec = {'id': edits.new_insert_id(), 'index': index, 'title': title, 'before': before}
+            data['inserted'].append(rec)
+            name = edits.inserted_name(rec['id'])
+            data['chapters'][str(index)] = {'name': name, 'blocks': {}, 'added': paragraphs}
+            edits.save_edits(job_dir, data)
+            row = {'index': index, 'name': name, 'name_title': title, 'inserted': True, 'chars': 0, 'preview': '',
+                   'toc': [title], 'auto': False, 'selected': True, 'status': '', 'edited': 0}
+            self._refresh_row(job_dir, row, [], {}, paragraphs)
+            pos = next((n for n, c in enumerate(rows) if c['index'] == before), len(rows))
+            rows.insert(pos, row)
+            self.save(job)
+            return job
+
+    def delete_inserted(self, job_id, chapter_index):
+        """Remove an inserted chapter (its chapter index stays taken, so others keep theirs)."""
+        from vibetome.web import edits
+        with self.lock:
+            job = self.get(job_id)
+            self._check_editable(job)
+            job_dir = self.dir(job_id)
+            data = edits.load_edits(job_dir)
+            rec = edits.inserted_record(data, chapter_index)
+            if rec is None:
+                raise KeyError(chapter_index)
+            rec['deleted'] = True
+            name = edits.inserted_name(rec['id'])
+            data['chapters'].pop(str(chapter_index), None)
+            edits.save_edits(job_dir, data)
+            for f in edits.stale_outputs(job_dir / 'out', name):
                 f.unlink()
+            job['chapters'] = [c for c in job['chapters'] if c['index'] != chapter_index]
             self.save(job)
             return job
 
@@ -691,16 +783,19 @@ class JobStore:
         try:
             print(f"\n=== Job started {time.strftime('%Y-%m-%d %H:%M:%S')} voice={job['voice']} "
                   f"speed={job['speed']} device={job['device']} ===")
-            n_edited = sum(len(c['blocks']) for c in user_edits['chapters'].values())
+            n_edited = sum(len(c.get('blocks', {})) + len(c.get('added', [])) for c in user_edits['chapters'].values())
             if n_edited:
                 print(f'Using {n_edited} edited paragraph(s) in {len(user_edits["chapters"])} section(s)')
             book = epub.read_epub(str(run_epub))
             document_chapters = core.find_document_chapters_and_extract_texts(book)
-            selected = [c for c in document_chapters if chapter_by_index[c.chapter_index]['selected']]
+            # In the chapter table's order: inserted chapters sit where they were inserted.
+            by_index = {c.chapter_index: c for c in document_chapters}
+            selected = [by_index[c['index']] for c in job['chapters'] if c['selected'] and c['index'] in by_index]
             if job.get('annotate'):
                 print(f"Emotion annotation: model={job.get('ollama_model') or '(default)'} "
                       f"url={job.get('ollama_url') or '(default)'} only={job.get('annotate_only')}")
             sidecar = out_dir / 'book.annotations.json'
+            from vibetome.web import settings as cfg
             device, devices = job['device'], None
             if device == ALL_GPUS:  # clone on every GPU; anything single-device uses the freest one
                 devices = list(self.gpus)
@@ -711,6 +806,7 @@ class JobStore:
                       annotate_only=job.get('annotate_only', False), ollama_url=job.get('ollama_url'),
                       ollama_model=job.get('ollama_model'), emotion_map=self.emotion_map, annotations_path=sidecar,
                       engine=job.get('engine') or 'kokoro', cast_path=out_dir / 'book.cast.json',
+                      omnivoice=cfg.omnivoice(self.data_dir) if job.get('engine') == 'omnivoice' else None,
                       readalong_bitrate=job.get('readalong_bitrate') or '48k', cast_model=job.get('cast_model'))
             m4b = out_dir / 'book.m4b'
             readalong_epub = out_dir / 'book_readalong.epub'

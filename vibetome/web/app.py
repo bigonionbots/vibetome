@@ -99,6 +99,16 @@ async def lifespan(_app):
 app = FastAPI(title='VibeTome', lifespan=lifespan)
 
 
+@app.middleware('http')
+async def revalidate_ui(request, call_next):
+    """The UI files (index.html, app.js, style.css) must be re-checked on every load: without this a
+    browser keeps running a cached app.js against a newer index.html after an update."""
+    response = await call_next(request)
+    if not request.url.path.startswith('/api/'):
+        response.headers.setdefault('Cache-Control', 'no-cache')
+    return response
+
+
 def _job_or_404(job_id):
     try:
         return store.get(job_id)
@@ -149,6 +159,9 @@ def _engines():
         'qwen': {'available': tts_qwen.is_available(), 'label': 'Qwen3-TTS', 'speed': 'about 1x real time',
                  'models': [tts_qwen.base_model_id(), tts_qwen.design_model_id()],
                  'emotions': list(tts_qwen.REFERENCE_LINES)},
+        # Needs Qwen3-TTS too: VoiceDesign makes the reference clips the server clones from.
+        'omnivoice': {'available': tts_qwen.is_available(), 'label': 'OmniVoice', 'speed': 'server dependent',
+                      'default_url': __import__('vibetome.tts_omnivoice', fromlist=['x']).default_url()},
     }
 
 
@@ -199,7 +212,7 @@ class StartRequest(BaseModel):
     ollama_url: str | None = Field(None, max_length=300)
     ollama_model: str | None = Field(None, max_length=200)
     cast_model: str | None = Field(None, max_length=200)   # casting with Qwen; empty = ollama_model
-    engine: Literal['kokoro', 'qwen'] = 'kokoro'
+    engine: Literal['kokoro', 'qwen', 'omnivoice'] = 'kokoro'
     readalong_bitrate: Literal['32k', '48k', '64k'] = '48k'
 
 
@@ -208,7 +221,7 @@ def start_job(job_id: str, req: StartRequest):
     _job_or_404(job_id)
     if req.voice not in ALL_VOICES:
         raise HTTPException(400, f'Unknown voice {req.voice}')
-    if req.engine == 'qwen' and not _engines()['qwen']['available']:
+    if req.engine != 'kokoro' and not _engines()['qwen']['available']:
         raise HTTPException(400, 'The Qwen3-TTS engine is not installed in this image')
     try:
         job = store.start(job_id, req.voice, req.speed, req.chapters, req.device,
@@ -300,18 +313,49 @@ def get_chapter_text(job_id: str, chapter_index: int):
 class ChapterEdits(BaseModel):
     # block index -> text. Paragraphs left out are reverted to the original; {} reverts the section.
     paragraphs: dict[int, str] = Field(default_factory=dict)
+    added: list[str] | None = None   # paragraphs after the original ones; None keeps them, [] removes them
+    title: str | None = Field(None, max_length=200)   # an inserted chapter's title
 
 
 @app.put('/api/jobs/{job_id}/chapters/{chapter_index}/text')
 def put_chapter_text(job_id: str, chapter_index: int, req: ChapterEdits):
     _job_or_404(job_id)
     try:
-        job = store.set_chapter_edits(job_id, chapter_index, req.paragraphs)
+        job = store.set_chapter_edits(job_id, chapter_index, req.paragraphs, req.added, req.title)
     except KeyError:
         raise HTTPException(404, 'Section not found')
     except ValueError as e:
         raise HTTPException(409, str(e))
     return {'job': job | _extras(job), 'text': store.chapter_text(job_id, chapter_index)}
+
+
+class ChapterInsert(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    text: str = Field(..., min_length=1, max_length=100_000)   # paragraphs separated by blank lines
+    before: int | None = None   # chapter index to insert before; None = at the end
+
+
+@app.post('/api/jobs/{job_id}/chapters')
+def insert_chapter(job_id: str, req: ChapterInsert):
+    """Insert a chapter of your own text (spoken, and an m4b chapter of its own)."""
+    _job_or_404(job_id)
+    try:
+        job = store.insert_chapter(job_id, req.title, req.text, req.before)
+    except ValueError as e:
+        raise HTTPException(409 if 'Wait for' in str(e) else 400, str(e))
+    return job | _extras(job)
+
+
+@app.delete('/api/jobs/{job_id}/chapters/{chapter_index}')
+def delete_inserted_chapter(job_id: str, chapter_index: int):
+    _job_or_404(job_id)
+    try:
+        job = store.delete_inserted(job_id, chapter_index)
+    except KeyError:
+        raise HTTPException(404, 'Only chapters you inserted can be deleted')
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    return job | _extras(job)
 
 
 @app.get('/api/jobs/{job_id}/chapters/{chapter_index}/annotations')
@@ -546,9 +590,16 @@ class OpdsSettings(BaseModel):
     password: str | None = Field(None, max_length=500)   # None keeps the stored password, "" clears it
 
 
+class OmniVoiceSettings(BaseModel):
+    url: str | None = Field(None, max_length=500)
+    api_key: str | None = Field(None, max_length=2000)   # None keeps the stored key, "" clears it
+    parallel: int | None = Field(None, ge=1, le=16)
+
+
 class SettingsEdit(BaseModel):
     abs: AbsSettings | None = None
     opds: OpdsSettings | None = None
+    omnivoice: OmniVoiceSettings | None = None
 
 
 @app.get('/api/settings')
@@ -560,8 +611,30 @@ def get_settings():
 @app.put('/api/settings')
 def put_settings(req: SettingsEdit):
     from vibetome.web import settings as cfg
-    changes = {k: v.model_dump(exclude_unset=True) for k, v in (('abs', req.abs), ('opds', req.opds)) if v}
-    return cfg.public(cfg.update(DATA_DIR, changes))
+    changes = {k: v.model_dump(exclude_unset=True)
+               for k, v in (('abs', req.abs), ('opds', req.opds), ('omnivoice', req.omnivoice)) if v}
+    try:
+        return cfg.public(cfg.update(DATA_DIR, changes))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+class OmniVoiceTest(BaseModel):
+    url: str | None = Field(None, max_length=500)
+    api_key: str | None = Field(None, max_length=2000)
+
+
+@app.post('/api/integrations/omnivoice/test')
+def omnivoice_test(req: OmniVoiceTest):
+    """Check an OmniVoice server (the given URL/key, or the saved ones): is it up with its model loaded?"""
+    from vibetome import tts_omnivoice
+    from vibetome.web import settings as cfg
+    saved = cfg.omnivoice(DATA_DIR)
+    try:
+        client = tts_omnivoice.OmniVoice(req.url or saved['url'], req.api_key or saved['api_key'])
+        return {'url': client.url, 'health': client.health()}
+    except tts_omnivoice.OmniVoiceError as e:
+        raise HTTPException(502, str(e))
 
 
 class AbsTest(BaseModel):

@@ -305,8 +305,19 @@ class RoutesTest(unittest.TestCase):
                 ('GET', '/api/jobs/{job_id}/chapters/{chapter_index}/annotations'),
                 ('GET', '/api/settings'), ('PUT', '/api/settings'), ('POST', '/api/integrations/abs/test'),
                 ('POST', '/api/jobs/{job_id}/abs'), ('GET', '/api/opds/feed'), ('GET', '/api/opds/search'),
-                ('GET', '/api/opds/image'), ('POST', '/api/opds/import')]:
+                ('GET', '/api/opds/image'), ('POST', '/api/opds/import'),
+                ('POST', '/api/integrations/omnivoice/test'), ('POST', '/api/jobs/{job_id}/chapters'),
+                ('DELETE', '/api/jobs/{job_id}/chapters/{chapter_index}'),
+                ('PUT', '/api/jobs/{job_id}/chapters/{chapter_index}/text')]:
             self.assertIn((method, path), have)
+
+    def test_ui_files_are_revalidated(self):
+        from fastapi.testclient import TestClient
+        from vibetome.web.app import app
+        with TestClient(app) as client:
+            for path in ('/', '/app.js', '/style.css'):
+                self.assertEqual(client.get(path).headers.get('cache-control'), 'no-cache', path)
+            self.assertNotEqual(client.get('/api/info').headers.get('cache-control'), 'no-cache')
 
 
 class ReadalongBitrateTest(unittest.TestCase):

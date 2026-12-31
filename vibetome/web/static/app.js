@@ -50,8 +50,11 @@ function deviceLabel(d) {
   return `GPU ${d.id.split(':')[1]} · ${d.name}${d.memory_gb ? ` (${d.memory_gb} GB)` : ''}`;
 }
 // Rough throughput figures from the README: ~600 chars/s on a T4 GPU, ~60 chars/s on CPU.
-const guessRate = (id, engine) => engine === 'qwen' ? (isGpuDevice(id) ? 13 * gpuCount(id) : 1) : (isGpuDevice(id) ? 600 : 60);
+const guessRate = (id, engine) => engine === 'omnivoice' ? 40 * ((conn && conn.omnivoice && conn.omnivoice.parallel) || 2)
+  : engine === 'qwen' ? (isGpuDevice(id) ? 13 * gpuCount(id) : 1) : (isGpuDevice(id) ? 600 : 60);
 const qwenInfo = () => (info && info.engines && info.engines.qwen) || { available: false, presets: [] };
+const omniInfo = () => (info && info.engines && info.engines.omnivoice) || { available: false };
+const castEngine = e => e === 'qwen' || e === 'omnivoice';  // designed voices per character
 
 // ---------- sidebar ----------
 function renderJobList() {
@@ -190,6 +193,7 @@ function buildView() {
 
   const engSel = $('[data-field=engine]', root);
   engSel.querySelector('option[value=qwen]').disabled = !qwenInfo().available;
+  engSel.querySelector('option[value=omnivoice]').disabled = !omniInfo().available;
   engSel.value = edit.engine;
   engSel.onchange = () => { edit.engine = engSel.value; localStorageSet('engine', engSel.value); applyEngine(); };
   setupCastBox(root);
@@ -292,7 +296,7 @@ function updateDeviceHint() {
 function updateReadalongHint() {
   if (!view) return;
   const hint = $('.readalong-hint', view);
-  const english = edit.engine === 'qwen' || 'ab'.includes(edit.voice[0]);
+  const english = castEngine(edit.engine) || 'ab'.includes(edit.voice[0]);
   hint.textContent = {
     word: english
       ? 'Also creates an EPUB 3 with the audio built in. Reading apps that support it (Thorium, Apple Books, BookFusion) highlight each word as it is spoken.'
@@ -312,6 +316,7 @@ function onViewClick(e) {
     'sel-all': () => setSelection(current.chapters.map(c => c.index)),
     'sel-none': () => setSelection([]),
     'sel-auto': () => setSelection(current.chapters.filter(c => c.auto).map(c => c.index)),
+    'insert-chapter': openInsertDialog,
     'refresh-models': refreshModels,
     'cast-preview': () => castPreview(btn),
     'cast-reseed': () => castReseed(btn),
@@ -337,7 +342,7 @@ function updateView() {
   if (!view || !current) return;
   const j = current, root = view;
   const active = ACTIVE.includes(j.state);
-  if (edit.engine === 'qwen' && cast && cast.state !== j.state) {  // a run may have picked voices: reload
+  if (castEngine(edit.engine) && cast && cast.state !== j.state) {  // a run may have picked voices: reload
     cast.state = j.state;
     loadCast();
   }
@@ -400,7 +405,7 @@ function updateView() {
   const audioReady = j.state === 'done' && !!j.output_size;
   $('[data-act=download]', root).hidden = !audioReady;
   $('.player', root).hidden = !audioReady;
-  const prepared = j.engine === 'qwen';
+  const prepared = castEngine(j.engine);
   $('.result-title', root).textContent = audioReady ? 'Your audiobook is ready' : prepared ? 'Annotations, cast and voices ready' : 'Annotations ready';
   if (j.state === 'done' && !audioReady) {
     const took = j.finished_at && j.started_at ? ` · took ${fmtDuration(j.finished_at - j.started_at)}` : '';
@@ -458,7 +463,7 @@ function updateView() {
 function renderChapters() {
   const j = current;
   const canEdit = editable() && !(j.state === 'done' && !settingsOpen);
-  const key = JSON.stringify([canEdit, [...edit.selected], j.chapters.map(c => [c.status, c.chars, c.edited || 0])]);
+  const key = JSON.stringify([canEdit, [...edit.selected], j.chapters.map(c => [c.index, c.status, c.chars, c.edited || 0, c.name_title || ''])]);
   if (key === lastRowsKey) return;
   lastRowsKey = key;
 
@@ -472,13 +477,14 @@ function renderChapters() {
     const td0 = document.createElement('td'); td0.className = 'c-check'; td0.append(cb);
     const td1 = document.createElement('td'); td1.className = 'c-num muted'; td1.textContent = i + 1;
     const td2 = document.createElement('td');
-    const name = document.createElement('div'); name.className = 'ch-name'; name.textContent = c.name;
+    const name = document.createElement('div'); name.className = 'ch-name'; name.textContent = c.name_title || c.name;
+    if (c.inserted) { const b = document.createElement('span'); b.className = 'ch-inserted'; b.textContent = '✚ inserted'; b.title = 'A chapter you added (its own text and m4b chapter)'; name.append(b); }
     if (c.auto) { const a = document.createElement('span'); a.className = 'ch-auto'; a.textContent = 'AUTO'; a.title = 'Detected as a chapter'; name.append(a); }
     if (c.edited) { const e = document.createElement('span'); e.className = 'ch-edited'; e.textContent = `✎ ${c.edited} edited`; e.title = 'Paragraphs with edited text'; name.append(e); }
-    if (c.chars || c.edited) {
+    {
       const tb = document.createElement('button');
-      tb.type = 'button'; tb.className = 'link-btn ch-text-btn'; tb.textContent = '📖 Text';
-      tb.title = 'View (and edit) the text of this section';
+      tb.type = 'button'; tb.className = 'link-btn ch-text-btn'; tb.textContent = c.chars ? '📖 Text' : '✎ Add text';
+      tb.title = c.chars ? 'View (and edit) the text of this section' : 'This section has no text: add some to have it read';
       tb.onclick = (e) => { e.stopPropagation(); openTextViewer(c.index); };
       name.append(tb);
     }
@@ -516,17 +522,19 @@ function renderChapters() {
 
 // ---------- section text viewer ----------
 const tv = { jobId: null, index: null, data: null, unlocked: false, draft: {},  // draft: block -> text
+             added: null, title: null,  // unsaved added paragraphs / inserted chapter title (null: unchanged)
              view: 'text', ann: null, filter: null, reviewPos: -1 };
 
 function tvActive() { return current && ACTIVE.includes(current.state); }
 
 async function openTextViewer(index) {
   const dlg = $('#text-dialog');
-  tv.jobId = current.id; tv.index = index; tv.unlocked = false; tv.draft = {};
+  tv.jobId = current.id; tv.index = index; tv.unlocked = false; tv.draft = {}; tv.added = null; tv.title = null;
   tv.view = 'text'; tv.ann = null; tv.filter = null; tv.reviewPos = -1;
   closePop();
   $('.td-body', dlg).innerHTML = '<p class="muted td-empty"><span class="spinner"></span> Loading…</p>';
-  $('.td-name', dlg).textContent = (current.chapters.find(c => c.index === index) || {}).name || '';
+  const row = current.chapters.find(c => c.index === index) || {};
+  $('.td-name', dlg).textContent = row.name_title || row.name || '';
   $('.td-meta', dlg).textContent = '';
   if (!dlg.open) dlg.showModal();
   try {
@@ -546,23 +554,43 @@ async function tvLoadAnnotations() {
 }
 
 function tvCurrent(p) { return p.block in tv.draft ? tv.draft[p.block] : p.text; }
-function tvDirtyCount() { return tv.data ? tv.data.paragraphs.filter(p => p.block in tv.draft && tv.draft[p.block] !== p.text).length : 0; }
+function tvAdded() { return tv.added !== null ? tv.added : (tv.data.added || []); }
+function tvDirtyCount() {
+  if (!tv.data) return 0;
+  const n = tv.data.paragraphs.filter(p => p.block in tv.draft && tv.draft[p.block] !== p.text).length;
+  const added = tv.added !== null && JSON.stringify(tv.added.map(t => t.trim()).filter(Boolean)) !== JSON.stringify(tv.data.added || []);
+  const title = tv.title !== null && tv.title.trim() !== (tv.data.title || '');
+  return n + (added ? 1 : 0) + (title ? 1 : 0);
+}
+function tvResetDrafts() { tv.draft = {}; tv.added = null; tv.title = null; }
+function tvMarkDirty() {
+  const n = tvDirtyCount(), dlg = $('#text-dialog');
+  $('.td-dirty', dlg).textContent = n ? `${n} unsaved change${n > 1 ? 's' : ''}` : 'No unsaved changes';
+  $('[data-td=save]', dlg).disabled = !n;
+  $('[data-td=discard]', dlg).disabled = !n;
+  $('[data-td=revert-all]', dlg).disabled = false;
+}
 
 function renderTextViewer() {
   const dlg = $('#text-dialog'), d = tv.data;
   const active = tvActive();
   if (active) tv.unlocked = false;
+  const added = tvAdded();
   const edited = d.paragraphs.filter(p => p.edited).length;
-  const chars = d.paragraphs.reduce((n, p) => n + tvCurrent(p).length, 0);
-  $('.td-name', dlg).textContent = d.name;
-  $('.td-meta', dlg).textContent = `${d.paragraphs.length} paragraphs · ${fmtInt(chars)} chars` + (edited ? ` · ${edited} edited` : '');
+  const chars = d.paragraphs.reduce((n, p) => n + tvCurrent(p).length, 0) + added.reduce((n, t) => n + t.length, 0);
+  $('.td-name', dlg).textContent = d.inserted ? (tv.title !== null ? tv.title : d.title) : d.name;
+  $('.td-meta', dlg).textContent = (d.inserted ? 'Inserted chapter · ' : '') +
+    `${d.paragraphs.length + added.length} paragraphs · ${fmtInt(chars)} chars` + (edited ? ` · ${edited} edited` : '') +
+    (added.length && !d.inserted ? ` · ${added.length} added` : '');
+  $('[data-td=delete-chapter]', dlg).hidden = !d.inserted;
+  $('[data-td=delete-chapter]', dlg).disabled = active;
   const lock = $('[data-td=lock]', dlg);
   lock.textContent = tv.unlocked ? '🔓 Editing' : '🔒 Locked';
   lock.setAttribute('aria-pressed', String(tv.unlocked));
   lock.disabled = active;
   lock.title = active ? 'The book is being generated; text can be edited once it finishes or is cancelled'
     : tv.unlocked ? 'Lock the text again' : 'Unlock to edit this section’s text';
-  $('[data-td=revert-all]', dlg).disabled = active || (!edited && !tvDirtyCount());
+  $('[data-td=revert-all]', dlg).disabled = active || (!edited && !(d.added || []).length && !tvDirtyCount());
   const emotions = tv.view === 'emotions';
   const views = $('.td-views', dlg);
   views.hidden = !(tv.ann && tv.ann.available);
@@ -570,7 +598,7 @@ function renderTextViewer() {
   $('[data-td=view-emotions]', dlg).setAttribute('aria-selected', String(emotions));
   $('[data-td=view-emotions]', dlg).disabled = tvDirtyCount() > 0;
   $('[data-td=view-emotions]', dlg).title = tvDirtyCount() ? 'Save or discard your text changes first' : 'Review and edit the emotion annotations';
-  $('[data-td=revert-all]', dlg).hidden = emotions;
+  $('[data-td=revert-all]', dlg).hidden = emotions || d.inserted;
   if (emotions) lock.title = active ? 'The book is being generated; annotations can be edited once it finishes'
     : tv.unlocked ? 'Lock the annotations again' : 'Unlock to edit annotations';
   const notice = $('.td-notice', dlg);
@@ -587,15 +615,75 @@ function renderTextViewer() {
   const body = $('.td-body', dlg);
   closePop();
   $('.td-legend', dlg).hidden = !emotions;
-  if (!d.paragraphs.length) { body.innerHTML = '<p class="muted td-empty">This section has no text.</p>'; }
-  else if (emotions) { renderLegend(); body.replaceChildren(...d.paragraphs.map(p => renderEmoParagraph(p, active))); applyEmoFilter(); }
-  else body.replaceChildren(...d.paragraphs.map(p => renderTvParagraph(p, active)));
+  const n0 = d.paragraphs.length;
+  if (emotions) {
+    // added paragraphs are annotated like the rest, numbered after the original ones
+    const all = d.paragraphs.concat((d.added || []).map((t, k) => ({ block: n0 + k, text: t, original: '', edited: true })));
+    renderLegend(); body.replaceChildren(...all.map(p => renderEmoParagraph(p, active))); applyEmoFilter();
+  } else {
+    const nodes = [];
+    if (d.inserted && tv.unlocked) {
+      const lab = document.createElement('label'); lab.className = 'field td-title-field';
+      lab.innerHTML = '<span>Chapter title (in the audiobook’s chapter list)</span>';
+      const inp = document.createElement('input'); inp.type = 'text'; inp.maxLength = 200;
+      inp.value = tv.title !== null ? tv.title : d.title || '';
+      inp.oninput = () => { tv.title = inp.value; $('.td-name', dlg).textContent = inp.value; tvMarkDirty(); };
+      lab.append(inp); nodes.push(lab);
+    }
+    nodes.push(...d.paragraphs.map(p => renderTvParagraph(p, active)));
+    added.forEach((t, k) => nodes.push(renderAddedParagraph(t, k, active)));
+    if (!nodes.length || (!n0 && !added.length)) {
+      const empty = document.createElement('p'); empty.className = 'muted td-empty';
+      empty.textContent = tv.unlocked ? 'This section has no text. Add a paragraph to have it read.'
+        : 'This section has no text. Unlock (🔒) to add some.';
+      nodes.push(empty);
+    }
+    if (tv.unlocked) {
+      const add = document.createElement('button');
+      add.type = 'button'; add.className = 'btn ghost small td-add'; add.dataset.td = 'add-para';
+      add.textContent = '＋ Add paragraph'; add.disabled = active;
+      add.title = d.inserted ? 'Add a paragraph to this chapter' : 'Add a paragraph at the end of this section';
+      nodes.push(add);
+    }
+    body.replaceChildren(...nodes);
+  }
   const dirty = tvDirtyCount();
   $('.td-foot', dlg).hidden = !tv.unlocked || emotions;
   $('.td-dirty', dlg).textContent = dirty ? `${dirty} unsaved change${dirty > 1 ? 's' : ''}` : 'No unsaved changes';
   $('[data-td=save]', dlg).disabled = !dirty;
   $('[data-td=discard]', dlg).disabled = !dirty;
   if (tv.unlocked) body.querySelectorAll('textarea').forEach(autosize);
+}
+
+function renderAddedParagraph(text, k, active) {
+  const wrap = document.createElement('div');
+  const saved = (tv.data.added || [])[k];
+  wrap.className = 'td-para added' + (text !== saved ? ' dirty' : '');
+  if (tv.unlocked) {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.spellcheck = true; ta.rows = 2; ta.placeholder = 'Text to be read…';
+    ta.oninput = () => {
+      if (tv.added === null) tv.added = [...(tv.data.added || [])];
+      tv.added[k] = ta.value;
+      autosize(ta); wrap.classList.toggle('dirty', ta.value !== saved); tvMarkDirty();
+    };
+    wrap.append(ta);
+  } else {
+    const para = document.createElement('p'); para.textContent = text; wrap.append(para);
+  }
+  const tools = document.createElement('div'); tools.className = 'td-tools';
+  tools.append(tv.data.inserted ? 'your text' : 'added');
+  if (tv.unlocked) {
+    const rm = document.createElement('button');
+    rm.type = 'button'; rm.className = 'link-btn'; rm.textContent = '✕ Remove'; rm.disabled = active;
+    rm.onclick = () => {
+      if (tv.added === null) tv.added = [...(tv.data.added || [])];
+      tv.added.splice(k, 1); renderTextViewer();
+    };
+    tools.append(rm);
+  }
+  wrap.append(tools);
+  return wrap;
 }
 
 function autosize(t) { t.style.height = 'auto'; t.style.height = `${t.scrollHeight + 2}px`; }
@@ -646,11 +734,15 @@ function renderTvParagraph(p, active) {
   return wrap;
 }
 
-async function tvSave(paragraphTexts) {
-  // paragraphTexts: block -> text for every paragraph that should differ from the original
+async function tvSave(paragraphTexts, added) {
+  // paragraphTexts: block -> text for every paragraph that should differ from the original.
+  // added: the added paragraphs (undefined: the unsaved draft, if any).
+  const body = { paragraphs: paragraphTexts };
+  const a = added !== undefined ? added : tv.added;
+  if (a !== null && a !== undefined) body.added = a.map(t => t.trim()).filter(Boolean);
+  if (tv.title !== null) body.title = tv.title;
   const res = await api(`/api/jobs/${tv.jobId}/chapters/${tv.index}/text`, {
-    method: 'PUT', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ paragraphs: paragraphTexts }),
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   });
   tv.data = res.text;
   if (current && current.id === tv.jobId) { current = res.job; lastRowsKey = ''; updateView(); }
@@ -941,14 +1033,25 @@ function setupTextViewer() {
       else if (act === 'lock') {
         if (tv.unlocked && tvDirtyCount() && !confirm('Lock again and discard your unsaved changes?')) return;
         tv.unlocked = !tv.unlocked;
-        if (!tv.unlocked) tv.draft = {};
+        if (!tv.unlocked) tvResetDrafts();
         renderTextViewer();
-      } else if (act === 'discard') { tv.draft = {}; renderTextViewer(); }
-      else if (act === 'save') { await tvSave(tvEditsWith({})); tv.draft = {}; renderTextViewer(); }
-      else if (act === 'revert-all') {
-        if (!confirm('Revert this whole section to the original text?')) return;
-        tv.draft = {};
-        await tvSave({});
+      } else if (act === 'discard') { tvResetDrafts(); renderTextViewer(); }
+      else if (act === 'save') { await tvSave(tvEditsWith({})); tvResetDrafts(); renderTextViewer(); }
+      else if (act === 'add-para') {
+        if (tv.added === null) tv.added = [...(tv.data.added || [])];
+        tv.added.push('');
+        renderTextViewer();
+        const tas = $('.td-body', dlg).querySelectorAll('.td-para.added textarea');
+        if (tas.length) tas[tas.length - 1].focus();
+      } else if (act === 'delete-chapter') {
+        if (!confirm('Delete this inserted chapter?')) return;
+        current = await api(`/api/jobs/${tv.jobId}/chapters/${tv.index}`, { method: 'DELETE' });
+        tvResetDrafts(); tv.unlocked = false; dlg.close();
+        lastRowsKey = ''; updateView();
+      } else if (act === 'revert-all') {
+        if (!confirm('Revert this whole section to the original text? Paragraphs you added are removed too.')) return;
+        tvResetDrafts();
+        await tvSave({}, []);
         renderTextViewer();
       }
     } catch (err) { alert(err.message); }
@@ -963,7 +1066,7 @@ function setupTextViewer() {
 function tvClose() {
   const dlg = $('#text-dialog');
   if (tvDirtyCount() && !confirm('Close and discard your unsaved changes?')) return;
-  tv.draft = {}; tv.unlocked = false;
+  tvResetDrafts(); tv.unlocked = false;
   dlg.close();
 }
 
@@ -971,7 +1074,7 @@ function updateSummary() {
   if (!view) return;
   const chosen = current.chapters.filter(c => edit.selected.has(c.index));
   const chars = chosen.reduce((s, c) => s + c.chars, 0);
-  const qwen = edit.engine === 'qwen';
+  const qwen = castEngine(edit.engine);
   const secs = chars / guessRate(edit.device, edit.engine);
   // Audio length: roughly 15 chars per second of speech at 1x.
   const audio = chars / 15 / (qwen ? 1 : edit.speed || 1);
@@ -1062,6 +1165,11 @@ function setupConnections() {
     f('abs-status').textContent = '';
     f('opds-url').value = c.opds.url || ''; f('opds-user').value = c.opds.username || ''; f('opds-pass').value = '';
     f('opds-pass-state').textContent = c.opds.password_set ? '(saved)' : '';
+    const om = c.omnivoice || {};
+    f('omni-url').value = om.url || ''; f('omni-url').placeholder = omniInfo().default_url || 'http://localhost:8880';
+    f('omni-parallel').value = om.parallel || ''; f('omni-key').value = '';
+    f('omni-key-state').textContent = om.api_key_set ? '(saved)' : '';
+    f('omni-status').textContent = '';
     f('saved').textContent = '';
     dlg.showModal();
   };
@@ -1084,6 +1192,15 @@ function setupConnections() {
           (res.user.can_upload ? '' : ' — but this user cannot upload!') +
           (libraries.length ? '' : ' — no book libraries found');
       } catch (err) { f('abs-status').textContent = `⚠ ${err.message}`; }
+    } else if (b.dataset.cn === 'omni-test') {
+      f('omni-status').innerHTML = '<span class="spinner"></span> Connecting…';
+      try {
+        const res = await api('/api/integrations/omnivoice/test', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: f('omni-url').value.trim() || null, api_key: f('omni-key').value.trim() || null }),
+        });
+        f('omni-status').textContent = `✓ ${res.url} is ready` + (res.health.model_id ? ` (${res.health.model_id})` : '');
+      } catch (err) { f('omni-status').textContent = `⚠ ${err.message}`; }
     } else if (b.dataset.cn === 'save') {
       const [libraryId, folderId] = (f('abs-target').value || '|').split('|');
       const key = f('abs-key').value.trim(), pass = f('opds-pass').value;
@@ -1094,15 +1211,59 @@ function setupConnections() {
             abs: { url: f('abs-url').value.trim(), api_key: key || null, library_id: libraryId || null,
                    folder_id: folderId || null, include_epub: f('abs-epub').checked },
             opds: { url: f('opds-url').value.trim(), username: f('opds-user').value.trim(), password: pass ? pass : null },
+            omnivoice: { url: f('omni-url').value.trim(), api_key: f('omni-key').value.trim() || null,
+                         parallel: Number(f('omni-parallel').value) || null },
           }),
         });
         f('saved').textContent = '✓ Saved';
-        f('abs-key').value = ''; f('opds-pass').value = '';
+        f('abs-key').value = ''; f('opds-pass').value = ''; f('omni-key').value = '';
+        f('omni-key-state').textContent = (conn.omnivoice || {}).api_key_set ? '(saved)' : '';
         f('abs-key-state').textContent = conn.abs.api_key_set ? '(saved)' : '(not set)';
         f('opds-pass-state').textContent = conn.opds.password_set ? '(saved)' : '';
         if (current) updateView();
       } catch (err) { alert(err.message); }
     }
+  });
+}
+
+// ---------- inserting a chapter of your own ----------
+function openInsertDialog() {
+  const dlg = $('#insert-dialog'), j = current;
+  const f = n => $(`[data-ins=${n}]`, dlg);
+  f('title').value = j.title || '';
+  f('text').value = j.title ? `${j.title}${j.author ? `, by ${j.author}` : ''}.` : '';
+  const first = j.chapters.find(c => edit.selected.has(c.index));
+  f('before').replaceChildren(...j.chapters.map((c, i) => new Option(`Before #${i + 1}  ${c.name_title || c.name}`, c.index)),
+                              new Option('At the end', ''));
+  f('before').value = first ? String(first.index) : '';
+  f('status').textContent = '';
+  dlg.showModal();
+  f('title').focus();
+}
+
+function setupInsertDialog() {
+  const dlg = $('#insert-dialog');
+  const f = n => $(`[data-ins=${n}]`, dlg);
+  dlg.addEventListener('click', async (e) => {
+    if (e.target === dlg) { dlg.close(); return; }
+    const b = e.target.closest('[data-ins]');
+    if (!b || b.tagName !== 'BUTTON') return;
+    if (b.dataset.ins === 'cancel') { dlg.close(); return; }
+    if (b.dataset.ins !== 'add') return;
+    b.disabled = true;
+    try {
+      const before = f('before').value;
+      const job = await api(`/api/jobs/${current.id}/chapters`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: f('title').value.trim(), text: f('text').value, before: before === '' ? null : Number(before) }),
+      });
+      const added = job.chapters.find(c => !current.chapters.some(o => o.index === c.index));
+      current = job;
+      if (added) edit.selected.add(added.index);
+      lastRowsKey = ''; updateView();
+      dlg.close();
+    } catch (err) { f('status').textContent = `⚠ ${err.message}`; }
+    b.disabled = false;
   });
 }
 
@@ -1205,7 +1366,7 @@ let cast = null;  // GET /api/jobs/<id>/cast for the current job
 
 function applyEngine() {
   if (!view) return;
-  const qwen = edit.engine === 'qwen';
+  const qwen = castEngine(edit.engine);
   view.querySelectorAll('[data-kokoro]').forEach(el => { el.hidden = qwen; });
   view.querySelectorAll('[data-qwen]').forEach(el => { el.hidden = !qwen; });
   $('.annotate-only-text', view).textContent = qwen
@@ -1214,6 +1375,7 @@ function applyEngine() {
   $('[data-part=cast]', view).hidden = !qwen;
   const q = qwenInfo();
   $('.engine-hint', view).textContent = !q.available ? 'Qwen3-TTS is not installed in this image.'
+    : edit.engine === 'omnivoice' ? `The same voices as Qwen3-TTS (designed here), with every line voiced by your OmniVoice server at ${(conn && conn.omnivoice && conn.omnivoice.url) || omniInfo().default_url}. Set its address in ⚙ Connections. Turn on emotion annotation for a voice per character.`
     : qwen ? 'Much more natural, with a voice per character, but slow: about as long to make as to listen to. Turn on emotion annotation to give each character their own voice and delivery.'
       : 'Fast: a whole book in well under an hour on a GPU.';
   updateReadalongHint(); updateSummary();
@@ -1483,6 +1645,7 @@ async function init() {
   setupTextViewer();
   setupConnections();
   setupLibrary();
+  setupInsertDialog();
   await loadConnections();
   await refreshJobs();
   const id = location.hash.slice(1);

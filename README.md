@@ -109,6 +109,15 @@ Changing a voice re-voices only the chapters where it speaks. The cast is `<book
 Qwen3-TTS has no word timings of its own, so for read-along EPUBs each line is aligned to its text with
 torchaudio's MMS forced aligner, which adds a fraction of a second per line.
 
+**OmniVoice** uses the same cast, Voices panel, reference clips and emotion choices as Qwen3-TTS, but every line
+is cloned by an [omnivoice-server](https://github.com/maemreyo/omnivoice-server) (OpenAI-compatible wrapper of
+[k2-fsa/OmniVoice](https://github.com/k2-fsa/OmniVoice)), which can run on another machine. Qwen3-TTS VoiceDesign
+still designs the reference clips here, and read-along timings are still aligned here. Set the server's address
+(for example `192.168.1.236:8880`), how many lines to send at once (match its `--max-concurrent`) and an API key
+if it has one in **⚙ Connections**, where **Test connection** checks it; the default comes from `OMNIVOICE_URL`.
+A run checks the server before anything else. Qwen3-TTS and OmniVoice keep separate chapter audio, so switching
+between them keeps both, and moving the server to another machine re-voices nothing.
+
 ## Connections: Audiobookshelf and OPDS
 
 **⚙ Connections** (top right) stores, in `data/settings.json` (owner-only; secrets are never sent back to the
@@ -138,8 +147,15 @@ sentence. The audio inside is AAC at 48 kbps by default (about 3/4 the size of 6
 
 ## Editing before you generate
 
-Click **📖 Text** on a section to read it. Unlock it to fix or remove paragraphs; every edit can be reverted to
-the original, and the uploaded file is never changed.
+Click **📖 Text** on a section to read it. Unlock it to fix or remove paragraphs, or **＋ Add paragraph** at the
+end, which is also how a section with no text (a title page that is only an image) gets something read: its button
+says **✎ Add text**. Every edit can be reverted to the original, and the uploaded file is never changed.
+
+**＋ Insert chapter** (above the chapter table) adds a chapter of your own text anywhere, for example the book's
+title and author when the book has no page that says them. It is read like the rest, is a chapter of its own in
+the `.m4b` however short, and appears in the read-along EPUB's contents. Inserted at the very start, it replaces
+the automatic "Title – Author" line. Open it with **📖 Text** to change its title or text, or delete it.
+Chapter audio is named by section, so inserting, adding or unticking a chapter re-voices only that chapter.
 
 Switch to **Emotions** to review the annotations without touching JSON. Spans are tinted by emotion (deeper for
 higher intensity, fainter for narration), long pauses show as ticks, and the legend counts and filters each

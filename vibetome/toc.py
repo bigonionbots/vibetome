@@ -21,6 +21,11 @@ from pathlib import Path
 
 MIN_SECONDS = 15
 MAX_TITLE = 120
+INSERTED_PREFIX = 'vibetome_inserted_'  # sections the user added (web/edits.py), e.g. a title announcement
+
+
+def is_inserted(file_name):
+    return posixpath.basename(file_name or '').startswith(INSERTED_PREFIX)
 
 
 def _norm(href):
@@ -130,7 +135,8 @@ def load_times(wav_path):
 
 def chapters(sections, has_toc=True, min_seconds=MIN_SECONDS):
     """sections: in playback order, dicts {'duration': s, 'marks': [(title, seconds into the
-    section)], 'fallback': title}. Returns [(start, end, title)] over the joined audio."""
+    section)], 'fallback': title, 'keep': bool}. A kept section (one the user inserted) is a chapter of
+    its own however short. Returns [(start, end, title)] over the joined audio."""
     raw, offset = [], 0.0
     for n, s in enumerate(sections):
         marks = [(title, t, False) for title, t in sorted(s.get('marks') or [], key=lambda m: m[1])]
@@ -139,7 +145,7 @@ def chapters(sections, has_toc=True, min_seconds=MIN_SECONDS):
         if marks and marks[0][1] > 0 and not raw:
             marks[0] = (marks[0][0], 0.0, marks[0][2])  # the book's first chapter starts at the beginning
         for title, t, weak in marks:
-            raw.append([offset + min(max(t, 0.0), s['duration']), title, weak])
+            raw.append([offset + min(max(t, 0.0), s['duration']), title, weak, bool(s.get('keep'))])
         offset += s['duration']
     total = offset
     if not raw:
@@ -147,23 +153,24 @@ def chapters(sections, has_toc=True, min_seconds=MIN_SECONDS):
     # Several entries at the same time (a Part and its first chapter): one chapter, titles joined.
     # A guessed title gives way to a real one ("Title page" + "Prologue" is "Prologue").
     merged = []
-    for start, title, weak in raw:
-        if merged and start - merged[-1][0] < min_seconds and start < total:
+    for start, title, weak, keep in raw:
+        if merged and start - merged[-1][0] < min_seconds and start < total and not (keep or merged[-1][3]):
             prev = merged[-1]
             if prev[2] or weak:
                 prev[1], prev[2] = (prev[1], prev[2]) if weak and not prev[2] else (title, weak)
             else:
                 prev[1] = _join(prev[1], title)
         else:
-            merged.append([start, title, weak])
+            merged.append([start, title, weak, keep])
     out = []
-    for i, (start, title, _) in enumerate(merged):
+    for i, (start, title, _, keep) in enumerate(merged):
         end = merged[i + 1][0] if i + 1 < len(merged) else total
-        out.append([start, end, title])
-    if len(out) > 1 and out[-1][1] - out[-1][0] < min_seconds:  # a short last one joins the one before
+        out.append([start, end, title, keep])
+    if len(out) > 1 and out[-1][1] - out[-1][0] < min_seconds and not (out[-1][3] or out[-2][3]):
+        # a short last one joins the one before
         end = out.pop()[1]
         out[-1][1] = end
-    return [(round(a, 3), round(b, 3), t[:MAX_TITLE]) for a, b, t in out]
+    return [(round(a, 3), round(b, 3), t[:MAX_TITLE]) for a, b, t, _ in out]
 
 
 def _join(a, b):

@@ -17,6 +17,7 @@ services:
       OLLAMA_URL: http://ollama:11434        # emotion annotation pass (optional)
       OLLAMA_MODEL: qwen2.5:7b-instruct      # annotation: thousands of calls, 7B is enough
       OLLAMA_CAST_MODEL: qwen2.5:14b-instruct  # Qwen casting: a few calls, worth the bigger model
+      OMNIVOICE_URL: http://192.168.1.149:8880  # OmniVoice engine's server (⚙ Connections overrides it)
     restart: unless-stopped
     deploy:
       resources:

@@ -32,9 +32,7 @@ def chapter_number(chapter):
 
 
 def current_paragraphs(job_dir, chapter):
-    overrides = edits.chapter_edits(job_dir, chapter['index'])
-    xhtml = edits.chapter_xhtml(Path(job_dir) / 'book.epub', chapter['name'], overrides)
-    return seg.paragraphs_from_xhtml(xhtml)
+    return seg.paragraphs_from_xhtml(edits.section_xhtml(job_dir, chapter['index'], chapter['name']))
 
 
 def open_store(job_dir, create=False):
