@@ -760,12 +760,14 @@ class JobStore:
                     stats = kw['stats']
                     job['processed_chars'] = stats.processed_chars
                     job['progress'] = stats.progress
-                    # Measure the real throughput instead of core's fixed 500/50 chars/s guess.
+                    # Measure the real throughput instead of core's fixed 500/50 chars/s guess,
+                    # on text made in this run (chapters voiced earlier are skipped in no time).
                     now = time.time()
+                    made = stats.processed_chars - getattr(stats, 'skipped_chars', 0)
                     if rate['t0'] is None:
-                        rate['t0'], rate['c0'] = now, stats.processed_chars
+                        rate['t0'], rate['c0'] = now, made
                     elapsed = now - rate['t0']
-                    done = stats.processed_chars - rate['c0']
+                    done = made - rate['c0']
                     if elapsed > 20 and done > 0:
                         job['chars_per_sec'] = round(done / elapsed)
                         job['eta'] = (stats.total_chars - stats.processed_chars) / (done / elapsed)

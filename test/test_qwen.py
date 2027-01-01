@@ -1,5 +1,6 @@
 """Qwen3-TTS engine (vibetome/tts_qwen.py), its web cast panel, and the word aligner (vibetome/align.py).
 No model needed: Qwen and the aligner are faked. Run from test/: python -m unittest test_qwen"""
+import hashlib
 import json
 import sys
 import tempfile
@@ -282,6 +283,10 @@ class ReferenceTest(unittest.TestCase):
         self.assertEqual(r(type_='dialogue', emotion_='angry', intensity=0.3), 'neutral')
         self.assertEqual(r(type_='narration', emotion_='tense', intensity=0.7), 'neutral')  # 0.35 after scaling
         self.assertEqual(r(type_='narration', emotion_='sad', intensity=1.0), 'sad')
+        # tense has its own, higher bar (0.65); the others use clone_min_intensity (0.45)
+        self.assertEqual(r(type_='dialogue', emotion_='tense', intensity=0.5), 'neutral')
+        self.assertEqual(r(type_='dialogue', emotion_='tense', intensity=0.7), 'tense')
+        self.assertEqual(r(type_='dialogue', emotion_='sad', intensity=0.5), 'sad')
         self.assertTrue(all(len(t.split()) >= 15 for t in tts_qwen.REFERENCE_LINES.values()))
 
     def test_design_instruct_and_user_map(self):
@@ -291,10 +296,13 @@ class ReferenceTest(unittest.TestCase):
         self.assertEqual(tts_qwen.design_instruct('A man.', 'x accent', 'angry', q),
                          'A man, with a x accent. Angry, sharp and forceful.')
         tmp = Path(tempfile.mkdtemp()) / 'm.yaml'
-        tmp.write_text('qwen:\n  clone_min_intensity: 0.1\n  styles:\n    sad: "mournful"\n')
+        tmp.write_text('qwen:\n  clone_min_intensity: 0.1\n  min_intensity:\n    angry: 0.95\n  styles:\n    sad: "mournful"\n')
         emap = emotion.EmotionMap.load(tmp)
         q = tts_qwen.qwen_settings(emap)
         self.assertEqual(tts_qwen.reference_emotion(span('dialogue', 'sad', 0.2), emap, q), 'sad')
+        self.assertEqual(tts_qwen.reference_emotion(span('dialogue', 'angry', 0.9), emap, q), 'neutral')
+        self.assertEqual(tts_qwen.reference_emotion(span('dialogue', 'tense', 0.6), emap, q), 'neutral')  # default kept
+        self.assertEqual(q['min_intensity'], {'tense': 0.65, 'angry': 0.95})
         self.assertTrue(tts_qwen.design_instruct('A.', 'b', 'sad', q).endswith('Mournful.'))
         self.assertIn('Warm and cheerful', tts_qwen.design_instruct('A.', 'b', 'happy', q))  # others keep defaults
 
@@ -304,7 +312,7 @@ class ReferenceTest(unittest.TestCase):
         self.assertEqual(a.fingerprint(), b.fingerprint())
 
 
-def fixture_chapter(emotion_='tense', intensity=0.6):
+def fixture_chapter(emotion_='tense', intensity=0.7):
     doc = (FIXTURES / 'emotion_story' / 'OEBPS' / 'chapter_1.xhtml').read_bytes()
     paras = seg.paragraphs_from_xhtml(doc)
     anns = [ann.merge_narration(p, [dict(s, speaker='Mara' if s['type'] == 'dialogue' else None, emotion=emotion_,
@@ -319,7 +327,7 @@ MARA = {'version': 2, 'characters': {'Mara': {'description': 'A young woman.', '
 class PlanTest(unittest.TestCase):
     def setUp(self):
         self.emap = emotion.EmotionMap.load(None)
-        self.emap.narration_intensity = 0.5  # narration tense 0.6 -> 0.3: below clone_min_intensity
+        self.emap.narration_intensity = 0.5  # narration tense 0.7 -> 0.35: below tense's min_intensity
         self.doc, self.paras, self.anns = fixture_chapter()
 
     def test_plan(self):
@@ -389,6 +397,72 @@ class BankAndSynthesisTest(unittest.TestCase):
             for ws, we, t0, t1 in s['w']:
                 self.assertTrue(s['s'] <= ws < we <= s['e'])
         self.assertEqual({s['b'] for s in timing['sentences']}, {p.block_index for p in paras})
+
+
+class VoiceSpeedTest(unittest.TestCase):
+    """A voice's pace (Cast speed): kept in the cast, in every unit, in the fingerprint only when not
+    1.0, applied after cloning for Qwen and previewed at that pace."""
+
+    def setUp(self):
+        self.emap = emotion.EmotionMap.load(None)
+        self.emap.narration_intensity = 0.5
+        self.doc, self.paras, self.anns = fixture_chapter()
+
+    def test_cast_keeps_speeds(self):
+        self.assertEqual([tts_qwen.clean_speed(v) for v in (None, 'x', float('nan'), 0.1, 0.83, 1, 9)],
+                         [1.0, 1.0, 1.0, 0.5, 0.85, 1.0, 1.5])
+        base = tts_qwen.Cast(MARA)
+        slow = base.update_voice(N, speed=0.8).update_voice('Mara', speed=1.2)
+        self.assertEqual((slow.speed(N), slow.speed('Mara'), slow.speed(O)), (0.8, 1.2, 1.0))
+        self.assertEqual(slow.characters['Mara']['source'], base.characters['Mara']['source'])  # pace alone isn't a recast
+        self.assertEqual((slow.voice_id(N), slow.voice_id('Mara')), (base.voice_id(N), base.voice_id('Mara')))  # same clips
+        again = tts_qwen.Cast(slow.to_json())
+        self.assertEqual((again.speed(N), again.speed('Mara')), (0.8, 1.2))
+        self.assertNotIn('speed', tts_qwen.Cast(slow.update_voice(N, speed=1.0).to_json()).to_json()['narrator'])
+
+    def test_fingerprint_changes_only_for_a_voice_with_a_new_pace(self):
+        fp = lambda cast: tts_qwen.chapter_fingerprint(tts_qwen.plan_chapter(self.emap, cast, self.paras, self.anns), 'm')
+        base = tts_qwen.Cast(MARA)
+        self.assertEqual(fp(base), fp(base.update_voice(O, speed=0.8)))  # not used in this chapter
+        self.assertNotEqual(fp(base), fp(base.update_voice('Mara', speed=0.8)))
+        self.assertEqual(fp(base), fp(base.update_voice('Mara', speed=0.8).update_voice('Mara', speed=1.0)))
+        # what chapters made before speeds existed were fingerprinted with
+        units = tts_qwen.plan_chapter(self.emap, base, self.paras, self.anns)
+        old = json.dumps(['m', sorted(tts_qwen.REFERENCE_LINES.items()),
+                          [[u['text'], u['voice'], u['ref'], u['pause_before_ms'], u['pause_after_ms']] for u in units]],
+                         ensure_ascii=False)
+        self.assertEqual(fp(base), 'qwen2:' + hashlib.sha1(old.encode()).hexdigest())
+
+    def test_qwen_lines_are_time_stretched_and_native_cloners_get_the_speed(self):
+        cast = tts_qwen.Cast(MARA).update_voice('Mara', speed=0.8)
+        units = tts_qwen.plan_chapter(self.emap, cast, self.paras, self.anns)
+        bank = tts_qwen.VoiceBank(Path(tempfile.mkdtemp()) / 'v', cast, tts_qwen.qwen_settings(self.emap))
+        fake = FakeQwen()
+        bank.ensure(lambda: fake, tts_qwen.references_needed(units), log=lambda *_: None)
+        audio = [a for a in tts_qwen.synthesize_chapter(fake, bank, units, self.paras) if a.any()]  # lines, no pauses
+        for u, a in zip(units, audio):
+            made = int(SR * 0.05 * len(u['text']))
+            self.assertAlmostEqual(len(a) / made, 1 / u['speed'], delta=0.03 if u['speed'] != 1 else 0)
+
+        class Native(FakeQwen):
+            native_speed = True
+
+            def clone(self, items, on_batch=None):
+                self.clones.append(items)
+                return [np.full(100, 0.1, dtype=np.float32) for _ in items]
+        native = Native()
+        audio = tts_qwen.synthesize_chapter(native, bank, units, self.paras)
+        self.assertEqual([it[2] for it in native.clones[0]], [u['speed'] for u in units])
+        self.assertTrue(all(len(a) == 100 for a in audio if a.any()))  # not stretched again
+
+    def test_change_speed_keeps_the_pitch(self):
+        t = np.arange(SR) / SR
+        tone = (0.3 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+        slow = tts_qwen.change_speed(tone, SR, 0.8)
+        self.assertAlmostEqual(len(slow) / len(tone), 1.25, delta=0.02)
+        peak = np.argmax(np.abs(np.fft.rfft(slow[SR // 4:SR // 4 + SR // 2]))) * SR / (SR // 2)
+        self.assertAlmostEqual(peak, 220, delta=4)
+        self.assertIs(tts_qwen.change_speed(tone, SR, 1.0), tone)
 
 
 class CloneBatchingTest(unittest.TestCase):
@@ -529,6 +603,21 @@ class CastApiTest(unittest.TestCase):
         with self.assertRaises(ValueError):  # no new clips while the GPU is busy...
             self.store.cast(self.jid, 'preview', name='Mara')
         self.assertEqual(self.store.cast(self.jid, 'preview', name='Roquat', emotion='angry'), p1)  # ...existing ones play
+
+    def test_speeds_are_saved_shown_and_previewed(self):
+        import soundfile
+        fake = FakeQwen()
+        v = self.store.cast(self.jid, 'save', narrator={'speed': 0.85}, speakers={'Roquat': {'as': 'own', 'speed': 1.1}})
+        self.assertEqual((v['narrator']['speed'], self.rows(v)['Roquat']['speed'], v['other']['speed']), (0.85, 1.1, 1.0))
+        with self.assertRaises(ValueError):
+            self.store.cast(self.jid, 'save', speakers={'everyone': {'speed': 0.9}})  # no voice of its own
+        with mock.patch.object(tts_qwen, 'shared_model', return_value=fake):
+            path = self.store.cast(self.jid, 'preview', name='@narrator')
+            self.assertEqual(self.store.cast(self.jid, 'preview', name='@narrator'), path)  # made once
+        self.assertEqual(path.parent.name, 'previews')
+        clip = soundfile.read(str(path))[0]
+        self.assertAlmostEqual(len(clip) / (2 * SR), 1 / 0.85, delta=0.03)  # the 2 s clip, slower
+        self.assertEqual(len(fake.designs), 1)
 
 
 class MultiGpuTest(unittest.TestCase):
@@ -835,6 +924,33 @@ class CoreQwenTest(unittest.TestCase):
             run()  # a voice edit makes new clips and re-voices the chapter
             self.assertGreater(len(fake.designs), designs)
             self.assertEqual(len(fake.clones), clones + 1)
+
+    def test_progress_counts_chapters_voiced_earlier_from_the_start(self):
+        from vibetome import core
+        tmp = Path(tempfile.mkdtemp())
+        book = build(FIXTURES / 'emotion_story', tmp / 'story.epub')
+        fake, seen = FakeQwen(), []
+
+        def post_event(name, **kw):
+            if name == 'CORE_PROGRESS':
+                s = kw['stats']
+                seen.append((s.processed_chars, s.skipped_chars, s.total_chars, len(fake.clones)))
+        with mock.patch.object(tts_qwen, 'shared_model', return_value=fake), \
+                mock.patch.object(tts_qwen, 'release'):
+            run = lambda numbers: core.main(str(book), 'af_heart', False, 1.0, str(tmp / 'out'), annotate=True,
+                                            llm_engine=FakeEngine(), engine='qwen', chapter_numbers=numbers,
+                                            post_event=post_event)
+            run([2])
+            seen.clear()
+            before = len(fake.clones)
+            run([2, 3])  # chapter #2 is voiced already
+        processed, skipped, total, clones = seen[0]
+        self.assertEqual(clones, before)  # reported before any cloning
+        self.assertGreater(skipped, 0)
+        self.assertEqual(processed, skipped)
+        self.assertLess(skipped, total)
+        self.assertEqual(seen[-1][1], skipped)  # counted once, not again when the chapter is passed over
+        self.assertLessEqual(seen[-1][0], total)  # (cloning counts spoken lines, a little under the text)
 
 
 if __name__ == '__main__':

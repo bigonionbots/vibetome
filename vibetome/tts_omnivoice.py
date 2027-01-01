@@ -45,6 +45,7 @@ class OmniVoice:
     """A client with the cloner interface synthesize_chapter uses: clone_prompt(), clone(),
     sample_rate. seed fixes OmniVoice's sampling so a re-run of a line sounds the same."""
 
+    native_speed = True  # clone() items may carry a speed: OmniVoice changes the pace itself
     ERROR_RETRIES = 3  # a line the server fails on (HTTP 5xx other than 503) is tried this many more times
 
     def __init__(self, url=None, api_key=None, parallel=None, language='en', timeout=600, seed=1234,
@@ -108,9 +109,11 @@ class OmniVoice:
         soundfile.write(buf, np.asarray(audio, dtype=np.float32), sr, format='WAV', subtype='PCM_16')
         return {'wav': buf.getvalue(), 'text': text}
 
-    def _form(self, text, prompt, seed):
+    def _form(self, text, prompt, seed, speed=1.0):
         boundary = 'vibetome' + secrets.token_hex(12)
         fields = {'text': text, 'response_format': 'wav', 'language': self.language}
+        if speed != 1.0:
+            fields['speed'] = str(speed)
         if prompt.get('text'):  # a recording without a transcript: OmniVoice works from the audio alone
             fields['ref_text'] = prompt['text']
         if seed is not None:
@@ -123,7 +126,7 @@ class OmniVoice:
                  'Content-Type: audio/wav\r\n\r\n').encode() + prompt['wav'] + f'\r\n--{boundary}--\r\n'.encode()
         return body, f'multipart/form-data; boundary={boundary}'
 
-    def clone_line(self, text, prompt, seed=None):
+    def clone_line(self, text, prompt, seed=None, speed=1.0):
         """One line as float32 audio at sample_rate. A line that comes back without speech (the
         server flags it) is tried once more with another seed. A server error (OmniVoice sometimes
         fails with a 500 "tensor is empty" on a short line that works on the next try) is tried
@@ -132,7 +135,7 @@ class OmniVoice:
         seed = self.seed if seed is None else seed
         attempt = errors = 0
         while True:
-            body, ctype = self._form(text, prompt, None if seed is None else seed + attempt)
+            body, ctype = self._form(text, prompt, None if seed is None else seed + attempt, speed)
             for retry in range(3):  # the server answers 503 while it loads or is overloaded
                 status, headers, data = self._send('POST', '/v1/audio/speech/clone', body, {'Content-Type': ctype})
                 if status != 503:
@@ -162,13 +165,13 @@ class OmniVoice:
             attempt += 1
 
     def clone(self, items, on_batch=None, seed=None):
-        """items: [(text, clone prompt)]. Returns float32 arrays in the same order, `parallel` lines
-        at a time. on_batch(chars) after each line."""
+        """items: [(text, clone prompt)] or [(text, clone prompt, speed)]. Returns float32 arrays in
+        the same order, `parallel` lines at a time. on_batch(chars) after each line."""
         lock = threading.Lock()
 
         def one(item):
-            text, prompt = item
-            audio = self.clone_line(text, prompt, seed)
+            text, prompt, speed = (tuple(item) + (1.0,))[:3]
+            audio = self.clone_line(text, prompt, seed, speed)
             if on_batch:
                 with lock:
                     on_batch(len(text))

@@ -376,3 +376,5 @@ select:disabled { opacity: .55; }
 .rec-slot .rec-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: .85rem; }
 .rec-slot textarea { width: 100%; }
 textarea.superseded { opacity: .55; }
+select.pace { font-size: .8rem; padding: 1px 4px; }
+.cast-speakers .desc .pace-slot { align-self: flex-start; margin-top: -1em; }

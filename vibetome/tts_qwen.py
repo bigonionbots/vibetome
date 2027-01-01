@@ -50,6 +50,7 @@ DEFAULT_VOICES = {
     OTHER: {'description': 'An adult man with a plain, neutral, friendly voice.', 'seed': 41},
 }
 MAX_DESCRIPTION = 400
+SPEED_MIN, SPEED_MAX = 0.5, 1.5  # a voice's pace relative to its reference clip (which sets it)
 
 # One reference line per emotion (each at least 15 words, written to carry the emotion). The
 # reference clip of a voice is VoiceDesign speaking this line with the voice's description.
@@ -121,6 +122,8 @@ class Cast:
                                 'seed': int(v.get('seed', DEFAULT_VOICES[key]['seed']))}
             if _valid_recording(v.get('recording')):
                 self.voices[key]['recording'] = dict(v['recording'])
+            if clean_speed(v.get('speed')) != 1.0:
+                self.voices[key]['speed'] = clean_speed(v['speed'])
         self.characters = {}
         for name, c in (data.get('characters') or {}).items():
             name = str(name).strip()
@@ -132,6 +135,10 @@ class Cast:
             entry.setdefault('source', 'user')
             if not _valid_recording(entry.get('recording')):
                 entry.pop('recording', None)
+            if clean_speed(entry.get('speed')) == 1.0:
+                entry.pop('speed', None)
+            else:
+                entry['speed'] = clean_speed(entry['speed'])
             self.characters[name] = entry
         lower = {n.lower(): n for n in self.characters}
         self.map = {}
@@ -180,6 +187,11 @@ class Cast:
             return 'rec-' + hashlib.sha1(payload.encode()).hexdigest()[:12]
         payload = json.dumps([design_model_id(), v['description'], self.accent, v['seed']], ensure_ascii=False)
         return hashlib.sha1(payload.encode()).hexdigest()[:12]
+
+    def speed(self, role):
+        """How fast the voice speaks relative to its reference clip (1.0: as the clip does). Not part
+        of voice_id: a new pace re-voices the voice's lines but keeps its clips."""
+        return clean_speed(self.voice(role).get('speed'))
 
     def recording(self, role):
         """The voice's recording ({'file', 'text', 'label', 'seconds'}), or None for a designed voice."""
@@ -242,19 +254,50 @@ class Cast:
             mapping[name] = role
         return Cast(data)
 
-    def update_voice(self, role, description=None, reseed=False):
+    def update_voice(self, role, description=None, reseed=False, speed=None):
         data = self.to_json()
         target = data[role.lstrip('@')] if role in (NARRATOR, OTHER) else data['characters'][role]
         if description is not None:
             target['description'] = clean_description(description)
         if reseed:
             target['seed'] = new_seed()
-        if role not in (NARRATOR, OTHER):
+        if speed is not None:
+            target['speed'] = clean_speed(speed)
+        if role not in (NARRATOR, OTHER) and (description is not None or reseed):
             target['source'] = 'user'
         return Cast(data)
 
 
 MAX_RECORDING_TEXT = 1000
+
+
+def clean_speed(value):
+    """A voice's speed: SPEED_MIN-SPEED_MAX in steps of 0.05; missing or invalid: 1.0."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    if v != v:  # NaN
+        return 1.0
+    return round(round(min(SPEED_MAX, max(SPEED_MIN, v)) * 20) / 20, 2)
+
+
+def change_speed(audio, sr, speed):
+    """audio played `speed` times as fast at the same pitch (ffmpeg's atempo). Unchanged at 1.0,
+    or without ffmpeg (with a warning)."""
+    speed = clean_speed(speed)
+    if speed == 1.0 or not len(audio):
+        return audio
+    import shutil
+    import subprocess
+    if not shutil.which('ffmpeg'):
+        print('Warning: ffmpeg not found; voice speeds are not applied')
+        return audio
+    raw = np.ascontiguousarray(audio, dtype=np.float32).tobytes()
+    out = subprocess.run(['ffmpeg', '-v', 'error', '-f', 'f32le', '-ar', str(sr), '-ac', '1', '-i', 'pipe:0',
+                          '-af', f'atempo={speed}', '-f', 'f32le', '-ar', str(sr), '-ac', '1', 'pipe:1'],
+                         input=raw, capture_output=True, check=True).stdout
+    return np.frombuffer(out, dtype=np.float32).copy()
 
 
 def _valid_recording(rec):
@@ -591,19 +634,31 @@ def qwen_settings(emap):
     from vibetome.emotion import _load_file, DEFAULT_MAP_PATH
     defaults = _load_file(DEFAULT_MAP_PATH).get('qwen') or {}
     user = (emap.raw.get('qwen') or {}) if emap else {}
-    merged = dict(defaults, **{k: v for k, v in user.items() if k != 'styles'})
+    merged = dict(defaults, **{k: v for k, v in user.items() if k not in ('styles', 'min_intensity')})
     merged['styles'] = dict(defaults.get('styles') or {}, **(user.get('styles') or {}))
+    merged['min_intensity'] = dict(defaults.get('min_intensity') or {}, **(user.get('min_intensity') or {}))
     return merged
+
+
+def min_intensity(emotion, settings):
+    """The intensity a line needs to be cloned from its emotion's clip: qwen.min_intensity[emotion]
+    when set (tense is the LLM's fallback for anything with stakes, so it gets a higher bar),
+    else qwen.clone_min_intensity."""
+    per = settings.get('min_intensity') or {}
+    try:
+        return float(per[emotion]) if per.get(emotion) is not None else float(settings.get('clone_min_intensity', 0.45))
+    except (TypeError, ValueError):
+        return float(settings.get('clone_min_intensity', 0.45))
 
 
 def reference_emotion(span, emap, settings=None):
     """Which emotion's reference clip a line is cloned from: its annotated emotion when the
-    (narration-scaled) intensity reaches clone_min_intensity, else neutral."""
+    (narration-scaled) intensity reaches that emotion's min_intensity, else neutral."""
     q = settings or qwen_settings(emap)
     narration = span['type'] == 'narration' or span.get('as_narration')
     i = float(span.get('intensity', 0)) * (emap.narration_intensity if narration and emap else 1.0)
     emo = span.get('emotion')
-    if emo in REFERENCE_LINES and emo != 'neutral' and i >= float(q.get('clone_min_intensity', 0.45)):
+    if emo in REFERENCE_LINES and emo != 'neutral' and i >= min_intensity(emo, q):
         return emo
     return 'neutral'
 
@@ -948,7 +1003,7 @@ def _split_long(text, limit=MAX_UNIT_CHARS):
 
 def plan_chapter(emap, cast, paragraphs, annotations, intro_text=None, max_units=None):
     """The chapter as a list of units, each one cloned line:
-    {'text', 'role', 'voice' (voice id), 'ref' (emotion of the reference clip),
+    {'text', 'role', 'voice' (voice id), 'ref' (emotion of the reference clip), 'speed' (the voice's),
      'pause_before_ms', 'pause_after_ms', 'para' (index or None), 'base'}
     'base' is the unit's offset in the paragraph text (for read-along), None for the intro."""
     settings = qwen_settings(emap)
@@ -956,7 +1011,7 @@ def plan_chapter(emap, cast, paragraphs, annotations, intro_text=None, max_units
 
     def add(text, role, ref, before, after, para, base):
         units.append({'text': text, 'role': role, 'voice': cast.voice_id(role), 'ref': ref,
-                      'pause_before_ms': before, 'pause_after_ms': after, 'para': para, 'base': base})
+                      'speed': cast.speed(role), 'pause_before_ms': before, 'pause_after_ms': after, 'para': para, 'base': base})
 
     if intro_text and intro_text.strip():
         add(intro_text.strip(), NARRATOR, 'neutral', 0, 0, None, None)
@@ -990,10 +1045,12 @@ def references_needed(units):
 
 
 def chapter_fingerprint(units, model_id):
-    """Changes whenever the chapter's audio would: text, voice (description, seed, accent),
-    reference emotion, pauses or the model. A voice edit re-voices only chapters using it."""
+    """Changes whenever the chapter's audio would: text, voice (description, seed, accent, speed),
+    reference emotion, pauses or the model. A voice edit re-voices only chapters using it. (A speed of
+    1.0 is left out, so chapters made before speeds existed keep their fingerprint.)"""
     payload = json.dumps([model_id, sorted(REFERENCE_LINES.items()),
-                          [[u['text'], u['voice'], u['ref'], u['pause_before_ms'], u['pause_after_ms']] for u in units]],
+                          [[u['text'], u['voice'], u['ref'], u['pause_before_ms'], u['pause_after_ms']]
+                           + ([u['speed']] if u.get('speed', 1.0) != 1.0 else []) for u in units]],
                          ensure_ascii=False)
     return 'qwen2:' + hashlib.sha1(payload.encode('utf-8')).hexdigest()
 
@@ -1001,10 +1058,15 @@ def chapter_fingerprint(units, model_id):
 def synthesize_chapter(cloner, bank, units, paragraphs, timing=None, aligner=None, on_progress=None):
     """Clone a planned chapter (plan_chapter); its reference clips must exist (VoiceBank.ensure).
     Returns float32 arrays (audio and silences) to concatenate. timing: optional dict, filled
-    with read-along timings in readalong's format (word times from the aligner)."""
-    items = [(u['text'], bank.prompt(cloner, u['role'], u['ref'])) for u in units]
+    with read-along timings in readalong's format (word times from the aligner). A voice's speed is
+    the cloner's own (OmniVoice: native_speed) or applied to each line afterwards (Qwen)."""
+    native = getattr(cloner, 'native_speed', False)
+    items = [(u['text'], bank.prompt(cloner, u['role'], u['ref'])) + ((u.get('speed', 1.0),) if native else ())
+             for u in units]
     audio = cloner.clone(items, on_batch=on_progress)
     sr = cloner.sample_rate
+    if not native:
+        audio = [change_speed(a, sr, u.get('speed', 1.0)) for u, a in zip(units, audio)]
     out, total = [], 0
     sentences = [] if timing is not None else None
     intro_end = 0.0

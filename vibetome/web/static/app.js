@@ -1486,6 +1486,23 @@ async function saveCast(body) {
   renderCast();
 }
 
+// A voice's pace relative to its reference clip: OmniVoice speaks at it, Qwen lines are time-stretched.
+const PACES = Array.from({ length: 21 }, (_, k) => Math.round((0.5 + k * 0.05) * 100) / 100);
+
+function paceSelect(name, speed, active) {
+  const sel = document.createElement('select');
+  sel.className = 'pace';
+  sel.title = 'Pace: how fast this voice speaks, compared with its reference clip. Changing it re-voices this voice’s lines on the next run (its clips are kept); ▶ plays the clip at this pace.';
+  sel.append(...PACES.map(p => new Option(p === 1 ? 'Pace 1.00×' : `Pace ${p.toFixed(2)}×`, p.toFixed(2))));
+  sel.value = Number(speed || 1).toFixed(2);
+  sel.disabled = active;
+  sel.onchange = () => {
+    const v = Number(sel.value);
+    saveCast(name.startsWith('@') ? { [name.slice(1)]: { speed: v } } : { speakers: { [name]: { speed: v } } });
+  };
+  return sel;
+}
+
 function speaksAsOptions(sel, row) {
   const opts = [new Option('Own voice', 'own')];
   const others = cast.characters.filter(c => c !== row.name);
@@ -1516,6 +1533,8 @@ function renderCast() {
     renderRecording($(`.voice-card[data-role="@${role}"] .rec-slot`, view), `@${role}`, cast[role].recording, active);
     t.classList.toggle('superseded', !!cast[role].recording);
     $(`.voice-card[data-role="@${role}"] [data-act=cast-reseed]`, view).hidden = !!cast[role].recording;
+    const pace = $(`.voice-card[data-role="@${role}"] .pace-slot`, view);
+    if (pace && document.activeElement !== pace.firstChild) pace.replaceChildren(paceSelect(`@${role}`, cast[role].speed, active));
   }
   // Remember the field being typed in, to give it back its focus and cursor after the redraw.
   const focused = document.activeElement && document.activeElement.closest && document.activeElement.closest('.cast-box')
@@ -1570,7 +1589,9 @@ function renderCast() {
       desc.classList.toggle('superseded', !!r.recording);
       const slot = document.createElement('div'); slot.className = 'rec-slot';
       renderRecording(slot, r.name, r.recording, active);
-      wrap.append(desc, state, slot);
+      const pace = document.createElement('div'); pace.className = 'pace-slot';
+      pace.append(paceSelect(r.name, r.speed, active));
+      wrap.append(desc, state, pace, slot);
       out.push(wrap);
     }
   }

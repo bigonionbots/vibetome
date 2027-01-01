@@ -82,8 +82,8 @@ For each span return:
 - index: the span number, in the same order
 - type: copy the given type ("quoted term" spans are dialogue-shaped but part of the narration: copy "dialogue", speaker null, and the emotion of the surrounding narration)
 - speaker: for dialogue, the character's name if it can be inferred from the text or context, otherwise null. Always null for narration. Use the fullest name the text gives (e.g. "Dr. Lewis", not "the doctor") and spell it the same way every time. Never use a pronoun.
-- emotion: exactly one of {", ".join(EMOTIONS)}. Use "whisper" only when the text indicates whispering or hushed speech. Prefer "neutral" for plain description.
-- intensity: 0.0 to 1.0, how strongly the emotion should color the delivery (0.2 subtle, 0.5 clear, 0.9 extreme)
+- emotion: exactly one of {", ".join(EMOTIONS)}. "neutral" is the default for narration AND dialogue: description, action, ordinary conversation, questions, explanations and plans are neutral, even in an exciting scene. Choose another emotion only when the words or the context clearly show it. Use "tense" only for real danger, threats, confrontation or held-breath suspense, not for ordinary stakes, hurry or mild worry. Use "whisper" only when the text indicates whispering or hushed speech. In most novels the large majority of spans are neutral.
+- intensity: 0.0 to 1.0, how strongly the emotion should color the delivery (0.2 subtle, 0.5 clear, 0.9 extreme). Keep it low unless the emotion is unmistakable; neutral spans are 0.0-0.2.
 - pause_after_ms: extra silence after the span. 0 when the text flows on; 150-400 for a beat; 500-1200 for a dramatic pause, a shock, or a scene-ending line.
 
 Return JSON: {{"spans": [...]}} with exactly one item per span."""

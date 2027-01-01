@@ -207,6 +207,7 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
     stats = SimpleNamespace(
         total_chars=sum(map(len, texts)),
         processed_chars=0,
+        skipped_chars=0,  # part of processed_chars that was already voiced (not made in this run)
         chars_per_sec=(tts_omnivoice_rate(omnivoice) if omni else
                        tts_qwen.CHARS_PER_SEC * max(1, len(devices or [])) if qwen else 500)
         if torch.cuda.is_available() else (2 if qwen else 50))
@@ -246,6 +247,15 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
                 tts_qwen.release(device, 'design')  # make room for the cloning model (also when cancelled)
         todo = [(i, c) for i, c in enumerate(selected_chapters, start=1)
                 if getattr(c, 'qwen_needs_audio', False) and not (max_chapters and i > max_chapters)]
+        # Chapters voiced by an earlier run count as done from the start, so progress and the
+        # ETA describe what is left instead of the whole book.
+        for i, c in enumerate(selected_chapters, start=1):
+            if not getattr(c, 'qwen_needs_audio', False) and not (max_chapters and i > max_chapters):
+                c.progress_counted = True
+                stats.processed_chars += len(c.extracted_text)
+                stats.skipped_chars += len(c.extracted_text)
+        if stats.skipped_chars:
+            advance_progress(stats, 0, post_event)
         if todo:
             if omni:  # one remote "device"; the aligner runs here
                 synthesize_qwen_chapters(todo, [cloner.url], bank, lang, readalong, stats, post_event,
@@ -288,7 +298,9 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
         if Path(chapter_wav_path).exists() and (not readalong or timing_path.exists()):
             if not getattr(chapter, 'qwen_done', False):  # made just now by synthesize_qwen_chapters
                 print(f'File for chapter {i} already exists. Skipping')
+            if not (getattr(chapter, 'qwen_done', False) or getattr(chapter, 'progress_counted', False)):
                 stats.processed_chars += len(text)
+                stats.skipped_chars += len(text)
             if post_event:
                 post_event('CORE_CHAPTER_FINISHED', chapter_index=chapter.chapter_index)
             continue

@@ -108,6 +108,14 @@ class ClientTest(unittest.TestCase):
         client.clone_line('a drone line', prompt)
         self.assertEqual([c['seed'] for c in self.srv.calls], ['1234', '1235'])
 
+    def test_speed_is_sent_only_when_not_1(self):
+        client = tts_omnivoice.OmniVoice(self.srv.url)
+        self.assertTrue(client.native_speed)
+        prompt = client.clone_prompt(np.zeros(SR, dtype=np.float32), SR, 'Ref.')
+        client.clone([('plain line', prompt), ('slow line', prompt, 0.85), ('as is', prompt, 1.0)])
+        speeds = {c['text']: c.get('speed') for c in self.srv.calls}
+        self.assertEqual(speeds, {'plain line': None, 'slow line': '0.85', 'as is': None})
+
     def test_server_errors_are_retried_with_another_seed(self):
         client = tts_omnivoice.OmniVoice(self.srv.url)
         prompt = client.clone_prompt(np.zeros(SR, dtype=np.float32), SR, 'Ref.')

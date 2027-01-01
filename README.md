@@ -73,7 +73,9 @@ It takes a speed from 0.5× to 2×.
 consistent with emotion: for each voice, Qwen's *VoiceDesign* model speaks one reference line per emotion (same
 description, same seed, so the same person in different moods), and every line of the book is then *cloned* by
 Qwen's *Base* model from the reference clip matching its annotated emotion. The narrator stays on the neutral clip
-unless the narration is strongly emotional (see `narration_intensity` and `qwen.clone_min_intensity`).
+unless the narration is strongly emotional (see `narration_intensity` and `qwen.clone_min_intensity`). "Tense"
+needs a higher intensity than the other emotions (`qwen.min_intensity`, 0.65), because the LLM tends to label
+anything with stakes tense; raise or lower any emotion's bar there without annotating again.
 
 In the web UI the **Voices** panel holds the book's cast:
 
@@ -85,6 +87,11 @@ In the web UI the **Voices** panel holds the book's cast:
   *undecided* (the next run decides);
 - ▶ plays the reference clip a run will clone from (pick the emotion to preview), and 🎲 tries a new take on the
   same description;
+- **Pace** (0.5× to 1.5×) sets how fast a voice speaks. Cloned lines copy the pace of their reference clip, and
+  designed clips often come out brisk (around 240 words a minute; audiobooks are usually read at 150 to 160), so
+  0.80× to 0.85× is a good start for a narrator. OmniVoice speaks at that pace itself; Qwen3-TTS lines are slowed
+  or sped up afterwards without changing the pitch. ▶ plays the clip at the chosen pace. A new pace keeps the
+  voice's clips and re-voices only the chapters that use it;
 - **🎙 Use a recording** clones any voice (narrator, other characters or a character) from your own recording
   instead of designing it: 5 to 20 seconds (at most 30) of one person speaking clearly, in any audio format. Type
   exactly what is said in it: Qwen3-TTS needs that transcript to clone closely (without it, it only copies the
@@ -236,6 +243,8 @@ emotions:
 
 qwen:
   clone_min_intensity: 0.45           # below this (narration scaled by narration_intensity) lines use the neutral clip
+  min_intensity:                      # per-emotion bars instead (default: tense 0.65)
+    tense: 0.75
   styles:
     sad: "sad and subdued, voice heavy"
 ```

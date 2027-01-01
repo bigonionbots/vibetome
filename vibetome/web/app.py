@@ -502,6 +502,7 @@ class VoiceEdit(BaseModel):
     description: str | None = Field(None, max_length=400)
     reseed: bool = False
     recording_text: str | None = Field(None, max_length=2000)   # transcript of the voice's recording
+    speed: float | None = Field(None, ge=0.5, le=1.5)   # pace relative to the reference clip (1.0: as is)
 
 
 class CastEdit(BaseModel):

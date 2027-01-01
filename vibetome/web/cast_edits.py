@@ -42,7 +42,8 @@ def _bank(job_dir, cast, emotion_map=None):
 def _voice_view(cast, bank, role):
     v = cast.voice(role)
     rec = v.get('recording')
-    return {'description': v['description'], 'seed': v['seed'], 'has_clip': bank.path(role, 'neutral').exists(),
+    return {'description': v['description'], 'seed': v['seed'], 'speed': cast.speed(role),
+            'has_clip': bank.path(role, 'neutral').exists(),
             'recording': {'label': rec.get('label'), 'seconds': rec.get('seconds'), 'text': rec.get('text') or '',
                           'present': bank.path(role, 'neutral').exists()} if rec else None}
 
@@ -77,8 +78,9 @@ def view(job_dir, emotion_map=None):
 
 
 def save(job_dir, accent=None, narrator=None, other=None, speakers=None, emotion_map=None):
-    """narrator / other: {'description'?, 'reseed'?}. speakers: {name: {'as'?, 'description'?, 'reseed'?}}
-    where 'as' is 'own', a character name, '@narrator', '@other' or None (undecided)."""
+    """narrator / other: {'description'?, 'reseed'?, 'speed'?, 'recording_text'?}. speakers: {name: {'as'?,
+    'description'?, 'reseed'?, 'speed'?, 'recording_text'?}} where 'as' is 'own', a character name,
+    '@narrator', '@other' or None (undecided). A speed re-voices the voice's lines, not its clips."""
     path = cast_file(job_dir)
     cast = tts_qwen.load_cast(path)
     if accent is not None:
@@ -87,8 +89,8 @@ def save(job_dir, accent=None, narrator=None, other=None, speakers=None, emotion
         cast = tts_qwen.Cast(data)
     for role, op in ((tts_qwen.NARRATOR, narrator), (tts_qwen.OTHER, other)):
         if op:
-            if op.get('description') is not None or op.get('reseed'):
-                cast = cast.update_voice(role, op.get('description'), bool(op.get('reseed')))
+            if op.get('description') is not None or op.get('reseed') or op.get('speed') is not None:
+                cast = cast.update_voice(role, op.get('description'), bool(op.get('reseed')), op.get('speed'))
             if op.get('recording_text') is not None:
                 cast = cast.set_recording_text(role, op['recording_text'])
     for name, op in (speakers or {}).items():
@@ -98,9 +100,10 @@ def save(job_dir, accent=None, narrator=None, other=None, speakers=None, emotion
         if 'as' in op:
             cast = cast.set_role(name, op['as'], op.get('description'))
         own = next((c for c in cast.characters if c.lower() == name.lower()), None)
-        if own and (op.get('description') is not None or op.get('reseed')):
-            cast = cast.update_voice(own, op.get('description'), bool(op.get('reseed')))
-        elif op.get('description') is not None or op.get('reseed'):
+        changes = op.get('description') is not None or op.get('reseed') or op.get('speed') is not None
+        if own and changes:
+            cast = cast.update_voice(own, op.get('description'), bool(op.get('reseed')), op.get('speed'))
+        elif changes:
             raise ValueError(f'{name} has no voice of its own to change')
         if op.get('recording_text') is not None:
             if not own:
@@ -144,7 +147,9 @@ def describe(job_dir, name, llm, emotion_map=None):
 
 def preview_clip(job_dir, name, emotion_name, designer_factory, emotion_map=None):
     """The reference clip for a speaker (or '@narrator' / '@other') and emotion, creating it if
-    needed. Returns its path. Undecided names preview the "other characters" voice."""
+    needed, at the voice's speed. Returns its path. Undecided names preview the "other characters"
+    voice. A clip at another speed is a copy in the voices folder's previews/ (the real run changes
+    the pace per line: OmniVoice itself, Qwen the same way as this)."""
     cast = tts_qwen.load_cast(cast_file(job_dir))
     role = name if name in (tts_qwen.NARRATOR, tts_qwen.OTHER) else cast.resolve(name)
     emo = emotion_name if emotion_name in tts_qwen.REFERENCE_LINES else 'neutral'
@@ -152,7 +157,20 @@ def preview_clip(job_dir, name, emotion_name, designer_factory, emotion_map=None
     path = bank.path(role, emo)
     if not path.exists():
         bank.make(designer_factory(), role, emo)
-    return path
+    speed = cast.speed(role)
+    if speed == 1.0:
+        return path
+    faster = voices_dir(job_dir) / 'previews' / f'{cast.voice_id(role)}-{emo}-{speed:.2f}.wav'
+    if not faster.exists():
+        import soundfile
+        audio, sr = soundfile.read(str(path), dtype='float32')
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        faster.parent.mkdir(parents=True, exist_ok=True)
+        tmp = faster.with_suffix('.tmp.wav')
+        soundfile.write(str(tmp), tts_qwen.change_speed(audio, sr, speed), sr)
+        tmp.replace(faster)
+    return faster
 
 
 MIN_RECORDING_SECONDS, MAX_RECORDING_SECONDS = 2.0, 30.0
