@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -32,6 +33,10 @@ class FakeABS(BaseHTTPRequestHandler):
     uploads = []        # (fields, {name: bytes})
     existing = set()    # folders already in the library
     can_scan = False
+    drop_files = False  # answer 200 but lose the files, as Audiobookshelf does when the move fails
+    upload_error = None
+    last_scan = 0
+    items = []
     log_message = lambda *a: None
 
     def _auth(self):
@@ -58,6 +63,13 @@ class FakeABS(BaseHTTPRequestHandler):
             self._json({'libraries': [
                 {'id': 'lib1', 'name': 'VibeTome', 'mediaType': 'book', 'folders': [{'id': 'fol1', 'fullPath': '/vt'}]},
                 {'id': 'pod', 'name': 'Podcasts', 'mediaType': 'podcast', 'folders': []}]})
+        elif self.path == '/abs/api/libraries/lib1':
+            self._json({'id': 'lib1', 'lastScan': FakeABS.last_scan})
+        elif self.path.startswith('/abs/api/libraries/lib1/items?'):
+            self._json({'results': [{'id': str(i), 'relPath': rel} for i, (rel, _) in enumerate(FakeABS.items)]})
+        elif self.path.startswith('/abs/api/items/'):
+            _, files = FakeABS.items[int(self.path.split('/')[-1].split('?')[0])]
+            self._json({'libraryFiles': [{'metadata': {'filename': n, 'size': len(b)}} for n, b in files.items()]})
         else:
             self._json({}, 404)
 
@@ -71,6 +83,11 @@ class FakeABS(BaseHTTPRequestHandler):
                                     environ={'REQUEST_METHOD': 'POST', 'CONTENT_LENGTH': str(length)})
             fields = {k: form[k].value for k in form.keys() if not form[k].filename}
             files = {form[k].filename: form[k].value for k in form.keys() if form[k].filename}
+            if self.upload_error:
+                self.send_response(500)
+                self.end_headers()
+                self.wfile.write(self.upload_error)
+                return
             folder = (fields.get('author'), fields.get('series'), fields['title'])
             if folder in self.existing and fields.get('overwrite') != 'true':
                 self.send_response(409)
@@ -81,6 +98,11 @@ class FakeABS(BaseHTTPRequestHandler):
             self.send_response(200)
             self.end_headers()
         elif self.path == '/abs/api/libraries/lib1/scan':
+            if self.can_scan:
+                FakeABS.last_scan += 1
+                FakeABS.items = [] if self.drop_files else [
+                    ('/'.join(f[k].replace(':', ' - ') for k in ('author', 'series', 'title') if f.get(k)), files)
+                    for f, files in self.uploads]
             self.send_response(200 if self.can_scan else 403)
             self.end_headers()
         else:
@@ -89,7 +111,13 @@ class FakeABS(BaseHTTPRequestHandler):
 
 class AbsClientTest(unittest.TestCase):
     def setUp(self):
-        FakeABS.uploads, FakeABS.existing = [], set()
+        FakeABS.uploads, FakeABS.existing, FakeABS.items = [], set(), []
+        FakeABS.can_scan = FakeABS.drop_files = False
+        FakeABS.upload_error = None
+        for name, value in (('scan_wait', 0.1), ('watcher_wait', 0.1), ('poll_seconds', 0.02)):
+            patcher = mock.patch.object(absmod.Audiobookshelf, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.server, url = serve(FakeABS)
         self.url = url + '/abs/'
 
@@ -119,6 +147,37 @@ class AbsClientTest(unittest.TestCase):
         FakeABS.can_scan = True
         self.assertTrue(c.scan('lib1'))
         FakeABS.can_scan = False
+
+    def test_confirm(self):
+        c = absmod.Audiobookshelf(self.url, KEY)
+        path = Path(tempfile.mkdtemp()) / 'a.m4b'
+        path.write_bytes(b'audio')
+        book = dict(title='Oz: Alice', files=[('Oz Alice.m4b', path)], author='T. Sullivan')
+        c.upload('lib1', 'fol1', **book)
+        self.assertEqual(c.confirm('lib1', **book), (False, False))  # may not scan, no watcher
+        FakeABS.can_scan = True
+        self.assertEqual(c.confirm('lib1', **book), (True, True))
+        with self.assertRaises(absmod.ABSMissing):  # same title, another author
+            c.confirm('lib1', **dict(book, author='Someone Else'))
+        path.write_bytes(b'longer audio')  # the library has a shorter file
+        with self.assertRaises(absmod.ABSMissing):
+            c.confirm('lib1', **book)
+        with mock.patch.object(c, '_last_scan', return_value=1):  # the scan never finishes
+            self.assertEqual(c.confirm('lib1', **book), (False, True))
+        with mock.patch.object(c, '_has_book', side_effect=absmod.ABSError('x')):
+            self.assertEqual(c.confirm('lib1', **book), (False, True))
+
+    def test_upload_500(self):
+        c = absmod.Audiobookshelf(self.url, KEY)
+        path = Path(tempfile.mkdtemp()) / 'a.m4b'
+        path.write_bytes(b'audio')
+        for body, expected in ((b'<!DOCTYPE html><html><pre>Internal Server Error</pre></html>', '/metadata/tmp'),
+                               (b'Internal Server Error', "book's folder")):
+            FakeABS.upload_error = body
+            with self.assertRaises(absmod.ABSError) as e:
+                c.upload('lib1', 'fol1', 'A', [('a.m4b', path)])
+            self.assertIn(expected, str(e.exception))
+            self.assertNotIn('<', str(e.exception))
 
     def test_bad_key_and_url(self):
         with self.assertRaises(absmod.ABSError):
@@ -162,11 +221,21 @@ class AbsClientTest(unittest.TestCase):
         title = store.get(jid)['title']
         self.assertEqual(sorted(FakeABS.uploads[-1][1]), sorted([f'{absmod.safe_name(title)}.m4b', f'{absmod.safe_name(title)}.epub']))
         self.assertIn('scans the library', st['message'])
+        self.assertFalse(st['verified'])
         store.send_to_abs(jid)
         self.assertEqual(wait()['state'], 'conflict')
         store.send_to_abs(jid, overwrite=True)
         self.assertEqual(wait()['state'], 'done')
         self.assertEqual(len(FakeABS.uploads[-1][1]), 1)  # include_epub defaults to the setting (off)
+        FakeABS.can_scan = True
+        store.send_to_abs(jid, overwrite=True)
+        st = wait()
+        self.assertEqual((st['state'], st['verified']), ('done', True), st)
+        FakeABS.drop_files = True
+        store.send_to_abs(jid, overwrite=True)
+        st = wait()
+        self.assertEqual(st['state'], 'failed')
+        self.assertIn('missing or incomplete', st['message'])
 
 
 ATOM = 'xmlns="http://www.w3.org/2005/Atom"'

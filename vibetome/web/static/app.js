@@ -1130,7 +1130,7 @@ function renderAbsRow(j, root, audioReady) {
   const when = st.finished_at ? ` · ${new Date(st.finished_at * 1000).toLocaleString()}` : '';
   $('.abs-status', row).textContent = st.state === 'uploading' ? (st.message || '')
     : st.state === 'conflict' ? `${st.message}. Replace it with this version?`
-      : st.state ? `${st.state === 'done' ? '✓ ' : '⚠ '}${st.message || ''}${when}` : '';
+      : st.state ? `${st.state === 'done' && st.verified !== false ? '✓ ' : '⚠ '}${st.message || ''}${when}` : '';
 }
 
 async function absSend(overwrite) {

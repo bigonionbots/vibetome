@@ -10,6 +10,8 @@ import http.client
 import json
 import mimetypes
 import secrets
+import time
+import unicodedata
 import urllib.parse
 from pathlib import Path
 
@@ -24,7 +26,15 @@ class ABSConflict(ABSError):
     """The book's folder (or one of its files) already exists in the library."""
 
 
+class ABSMissing(ABSError):
+    """The upload was accepted, but a finished library scan did not find the complete book."""
+
+
 class Audiobookshelf:
+    scan_wait = 180     # seconds to wait for a library scan to finish
+    watcher_wait = 30   # ... and for the folder watcher, when the key may not start scans
+    poll_seconds = 2
+
     def __init__(self, url, api_key, timeout=60):
         if not url or not api_key:
             raise ABSError('Set the Audiobookshelf URL and API key first')
@@ -143,8 +153,66 @@ class Audiobookshelf:
         if resp.status in (401, 403):
             raise ABSError('Audiobookshelf refused the upload: the API key needs the upload permission'
                            + (' (and update + delete to replace a book)' if overwrite else ''), resp.status)
+        if resp.status == 500:
+            # An HTML error page comes from its upload parser (writing the temporary file); its own
+            # upload code answers in plain text when it can't create the book's folder.
+            where = ('its temporary folder (/metadata/tmp)' if '<html' in text.lower()
+                     else "the book's folder in the library")
+            raise ABSError(f"Audiobookshelf could not save the upload (error 500). Check that {where} is writable "
+                           "and its disk isn't full; Audiobookshelf's log has the exact reason", 500)
         if resp.status >= 400:
             raise ABSError(f'Audiobookshelf answered {resp.status}: {text}', resp.status)
+
+    def confirm(self, library_id, title, files, author=None, series=None):
+        """Scan the library and check that the uploaded book is in it with every file at full size:
+        Audiobookshelf answers 200 to an upload even when moving the files into the library failed.
+        files: as for upload(). Returns (found, scanned); found is False when that could not be
+        determined (no permission to scan, a scan that takes too long, an API error). Raises
+        ABSMissing when scans finished and the book is absent or incomplete."""
+        want = [_path_key(p) for p in (author, series, title) if p]
+        sizes = sorted((Path(name).suffix.lower(), Path(path).stat().st_size) for name, path in files)
+        scanned = False
+        try:
+            # Twice: a scan already under way when we ask may have passed the folder before the upload.
+            for _ in range(2):
+                before = self._last_scan(library_id)
+                if not self.scan(library_id):
+                    return self._wait(lambda: self._has_book(library_id, want, sizes), self.watcher_wait), scanned
+                scanned = True
+                finished = self._wait(lambda: self._last_scan(library_id) != before, self.scan_wait)
+                if self._has_book(library_id, want, sizes):
+                    return True, scanned
+                if not finished:
+                    return False, scanned
+        except (ABSError, http.client.HTTPException):
+            return False, scanned
+        raise ABSMissing('Audiobookshelf accepted the upload, but after a library scan the book is missing or '
+                         "incomplete. Check that the library folder is writable and its disk isn't full; "
+                         "Audiobookshelf's log has the exact reason")
+
+    def _wait(self, check, seconds):
+        deadline = time.monotonic() + seconds
+        while not check():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(self.poll_seconds)
+        return True
+
+    def _last_scan(self, library_id):
+        return self._json('GET', f'/api/libraries/{urllib.parse.quote(library_id)}').get('lastScan')
+
+    def _has_book(self, library_id, want, sizes):
+        items = self._json('GET', f'/api/libraries/{urllib.parse.quote(library_id)}/items?minified=1&limit=0')
+        for item in items.get('results') or []:
+            rel = (item.get('relPath') or '').strip('/').split('/')
+            if item.get('isMissing') or [_path_key(p) for p in rel] != want:
+                continue
+            full = self._json('GET', f'/api/items/{urllib.parse.quote(item["id"])}?expanded=1')
+            have = [(Path(m.get('filename') or '').suffix.lower(), m.get('size'))
+                    for m in (f.get('metadata') or {} for f in full.get('libraryFiles') or [])]
+            if all(s in have for s in sizes):
+                return True
+        return False
 
     def scan(self, library_id):
         """Ask for a library scan. Returns False when the key isn't allowed to (admins only); the
@@ -156,6 +224,12 @@ class Audiobookshelf:
             if e.status in (401, 403):
                 return False
             raise
+
+
+def _path_key(part):
+    """A folder name reduced to what survives Audiobookshelf's clean-up of it (it drops or replaces
+    punctuation and cuts names at 127 characters)."""
+    return ''.join(ch for ch in unicodedata.normalize('NFC', part)[:120] if ch.isalnum()).casefold()[:90]
 
 
 def safe_name(text, fallback='book'):

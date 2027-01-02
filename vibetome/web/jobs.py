@@ -645,13 +645,16 @@ class JobStore:
             def progress(sent, total):
                 state['progress'] = int(sent * 100 / max(total, 1))
                 state['message'] = f'Uploading… {sent / 2**20:.0f} of {total / 2**20:.0f} MB'
-            client.upload(conf['library_id'], conf['folder_id'], job.get('title') or title, files,
-                          author=job.get('author') or None, series=series, overwrite=overwrite, on_progress=progress)
-            scanned = client.scan(conf['library_id'])
-            state.update(state='done', progress=100, finished_at=time.time(), replaced=overwrite,
+            book = dict(title=job.get('title') or title, files=files, author=job.get('author') or None, series=series)
+            client.upload(conf['library_id'], conf['folder_id'], **book, overwrite=overwrite, on_progress=progress)
+            state.update(progress=100, message='Uploaded; checking that Audiobookshelf has the book…')
+            found, scanned = client.confirm(conf['library_id'], **book)
+            state.update(state='done', progress=100, finished_at=time.time(), replaced=overwrite, verified=found,
                          files=[name for name, _ in files],
-                         message='Sent to Audiobookshelf' + ('' if scanned else
-                                 '; it appears once Audiobookshelf scans the library (the key may not start scans)'))
+                         message='In your Audiobookshelf library' if found else
+                                 'Uploaded, but not confirmed: ' + (
+                                     'the library scan has not shown the book yet' if scanned else
+                                     'it appears once Audiobookshelf scans the library (the key may not start scans)'))
         except absmod.ABSConflict as e:
             state.update(state='conflict', message=str(e))
         except Exception as e:
