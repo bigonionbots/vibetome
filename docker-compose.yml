@@ -1,3 +1,5 @@
+name: vibetome   # fixed, so the project name does not follow the folder name
+
 services:
   vibetome:
     build: .
@@ -51,3 +53,4 @@ services:
 
 volumes:
   ollama:
+    name: audiblez_ollama   # the existing volume (made when the folder was called audiblez), with the models
